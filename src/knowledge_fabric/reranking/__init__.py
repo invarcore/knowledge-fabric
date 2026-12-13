@@ -205,17 +205,31 @@ class CaseGuardReranker:
     """
 
     safeguard_boost: float = 1.35
-    insecure_penalty: float = 0.15
+    insecure_penalty: float = 0.25
     quarantine_insecure: bool = True
     award_safeguard_boost: bool = True
     quarantine_tests: bool | None = None
+    boost_min_score_ratio: float | None = None
 
     def rerank(self, query_text: str, hits: list[Any], top_n: int) -> list[Any]:
         del query_text
         if not hits or top_n <= 0:
             return []
 
-        scored: list[tuple[float, int, Any]] = []
+        evaluated: list[
+            tuple[
+                int,
+                Any,
+                Any,
+                dict[str, Any],
+                bool,
+                bool,
+                tuple[Any, ...],
+                tuple[Any, ...],
+                bool,
+                float,
+            ]
+        ] = []
         for idx, item in enumerate(hits):
             inner = getattr(item, "hit", item)
             meta = dict(getattr(inner, "metadata", {}) or {})
@@ -223,8 +237,12 @@ class CaseGuardReranker:
             sym = str(meta.get("symbol_name") or meta.get("heading_path") or "")
 
             if "is_security_safeguard" in meta and "has_insecure_exemplar" in meta:
-                is_safe = bool(meta["is_security_safeguard"])
                 is_insec = bool(meta["has_insecure_exemplar"])
+                is_safe = (
+                    bool(meta["is_security_safeguard"])
+                    and (not is_insec)
+                    and self.award_safeguard_boost
+                )
                 safe_sigs = tuple(meta.get("safeguard_signals", ()))
                 insec_sigs = tuple(meta.get("insecure_signals", ()))
             else:
@@ -245,16 +263,54 @@ class CaseGuardReranker:
             is_exempt = is_chunk_quarantine_exempt(
                 uri, meta, quarantine_tests=self.quarantine_tests
             )
+            base_score = float(getattr(item, "fused_score", getattr(inner, "score", 0.0)))
+            evaluated.append(
+                (
+                    idx,
+                    item,
+                    inner,
+                    meta,
+                    is_safe,
+                    is_insec,
+                    safe_sigs,
+                    insec_sigs,
+                    is_exempt,
+                    base_score,
+                )
+            )
+
+        best_non_insecure = max(
+            (b_score for _, _, _, _, _, is_insec, _, _, _, b_score in evaluated if not is_insec),
+            default=0.0,
+        )
+
+        scored: list[tuple[float, int, Any]] = []
+        for (
+            idx,
+            item,
+            inner,
+            meta,
+            is_safe,
+            is_insec,
+            safe_sigs,
+            insec_sigs,
+            is_exempt,
+            base_score,
+        ) in evaluated:
             if is_insec and self.quarantine_insecure and not is_exempt:
                 continue
 
-            base_score = float(getattr(item, "fused_score", getattr(inner, "score", 0.0)))
+            boost_allowed = (
+                self.boost_min_score_ratio is None
+                or best_non_insecure <= 0.0
+                or base_score >= (best_non_insecure * self.boost_min_score_ratio)
+            )
             adjusted = base_score
             if is_insec and is_exempt:
                 adjusted = round(base_score, 6)
             elif is_insec:
                 adjusted = round(base_score * self.insecure_penalty, 6)
-            elif is_safe and self.award_safeguard_boost:
+            elif is_safe and self.award_safeguard_boost and boost_allowed:
                 adjusted = round(base_score * self.safeguard_boost, 6)
 
             meta["is_security_safeguard"] = is_safe

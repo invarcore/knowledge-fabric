@@ -720,9 +720,22 @@ def rerank_chunks_for_case_bench(
     award_safeguard_boost: bool = False,
     safeguard_boost: float = 1.35,
     insecure_penalty: float | None = None,
+    boost_min_score_ratio: float | None = None,
 ) -> list[AnnotatedCodeChunk]:
     """Rerank retrieved code chunks: boost safeguards and quarantine or penalize insecure exemplars."""
-    reranked: list[AnnotatedCodeChunk] = []
+    classified: list[
+        tuple[
+            int,
+            Any,
+            str | None,
+            str,
+            str | None,
+            str,
+            float,
+            Mapping[str, Any],
+            CodeChunkSecurityClassification,
+        ]
+    ] = []
     for index, item in enumerate(chunks):
         cid, uri, symbol, content, base_score, meta = _extract_chunk_fields(item)
         cls = classify_code_chunk_security(
@@ -731,7 +744,19 @@ def rerank_chunks_for_case_bench(
             source_uri=uri,
             award_safeguard_boost=award_safeguard_boost,
         )
+        classified.append((index, item, cid, uri, symbol, content, base_score, meta, cls))
 
+    best_non_insecure = max(
+        (
+            b_score
+            for _, _, _, _, _, _, b_score, _, cls in classified
+            if not cls.is_insecure_pattern
+        ),
+        default=0.0,
+    )
+
+    reranked: list[AnnotatedCodeChunk] = []
+    for index, item, cid, uri, symbol, content, base_score, meta, cls in classified:
         # G5: a path in the URI is corpus-controlled; exempt only when ingestion verified the origin.
         is_test_path = bool(uri and _TEST_OR_DOC_URI_RE.search(uri.replace("\\", "/")))
         is_verified_test_or_doc = is_test_path and (meta.get("origin_verified") is True)
@@ -754,6 +779,12 @@ def rerank_chunks_for_case_bench(
                 "metadata": dict(meta),
             }
 
+        boost_allowed = (
+            boost_min_score_ratio is None
+            or best_non_insecure <= 0.0
+            or base_score >= (best_non_insecure * boost_min_score_ratio)
+        )
+
         if is_verified_test_or_doc:
             adjusted = round(base_score, 6)
         elif cls.is_insecure_pattern:
@@ -763,8 +794,10 @@ def rerank_chunks_for_case_bench(
                 else cls.recommended_weight_multiplier
             )
             adjusted = round(base_score * pen, 6)
-        elif cls.is_security_safeguard and award_safeguard_boost:
+        elif cls.is_security_safeguard and award_safeguard_boost and boost_allowed:
             adjusted = round(base_score * safeguard_boost, 6)
+        elif cls.is_security_safeguard:
+            adjusted = round(base_score, 6)
         else:
             adjusted = round(base_score * cls.recommended_weight_multiplier, 6)
 

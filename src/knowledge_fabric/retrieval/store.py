@@ -20,7 +20,8 @@ class RetrievalStore(Protocol):
         *,
         top_k: int = 10,
         filters: dict[str, object] | None = None,
-        tenant_id: str = "default",
+        source_type: str | None = None,
+        tenant_id: str | None = "default",
     ) -> list[RetrievalHit]:
         """Execute full-text keyword search filtered by tenant."""
 
@@ -30,7 +31,8 @@ class RetrievalStore(Protocol):
         *,
         top_k: int = 10,
         filters: dict[str, object] | None = None,
-        tenant_id: str = "default",
+        source_type: str | None = None,
+        tenant_id: str | None = "default",
     ) -> list[RetrievalHit]:
         """Execute dense vector similarity search filtered by tenant."""
 
@@ -79,7 +81,6 @@ class RetrievalStore(Protocol):
         tenant_id: str | None = None,
     ) -> dict[str, Any]:
         """Validate database relational invariants and detect orphaned records."""
-
 
 
 def build_retrieval_store(

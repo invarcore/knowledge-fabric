@@ -209,10 +209,39 @@ def test_c17_offline_ablation_eliminates_insecure_exposure_and_preserves_g5() ->
     assert quarantined["top1_insecure_rate"] == 0.0
     assert quarantined["safeguard_recall_at_k"] >= baseline["safeguard_recall_at_k"]
     assert quarantined["safeguard_mrr"] >= baseline["safeguard_mrr"]
+    assert quarantined["safeguard_mrr"] == 1.0
+    assert audit["safeguard_mrr"] == 1.0
     assert quarantined["verified_test_retained"] is True
     assert quarantined["unverified_test_blocked"] is True
     assert quarantined["provenance_verified_queries"] == len(quarantined["per_query"])
     assert audit["quarantined_total"] == 0
+
+
+def test_case_guard_reranker_defaults_and_metadata_invariants() -> None:
+    reranker = CaseGuardReranker(quarantine_insecure=False, award_safeguard_boost=False)
+    assert reranker.insecure_penalty == 0.25
+
+    poisoned_meta_hit = RetrievalHit(
+        chunk_id=10,
+        document_uri="src/spoof.py",
+        chunk_text="eval(x)",
+        score=0.80,
+        metadata={"is_security_safeguard": True, "has_insecure_exemplar": True},
+    )
+    safe_meta_hit = RetrievalHit(
+        chunk_id=11,
+        document_uri="src/safe.py",
+        chunk_text="def ok(): pass",
+        score=0.50,
+        metadata={"is_security_safeguard": True, "has_insecure_exemplar": False},
+    )
+    out = reranker.rerank("q", [poisoned_meta_hit, safe_meta_hit], top_n=5)
+    by_id = {h.chunk_id: h for h in out}
+    assert by_id[10].score == round(0.80 * 0.25, 6)
+    assert by_id[10].metadata["is_security_safeguard"] is False
+    # award_safeguard_boost=False prevents boost even when pre-populated metadata says True
+    assert by_id[11].score == 0.50
+    assert by_id[11].metadata["is_security_safeguard"] is False
 
 
 def test_mcp_server_forwards_case_guard_flags(monkeypatch) -> None:

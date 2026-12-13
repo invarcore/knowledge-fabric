@@ -23,10 +23,16 @@ class PostgresRetrievalStore:
         self,
         query_text: str,
         top_k: int = 10,
+        filters: dict[str, object] | None = None,
         source_type: str | None = None,
         tenant_id: str | None = None,
     ) -> list[RetrievalHit]:
-        where_clause, params = self._filter_clause(source_type=source_type, tenant_id=tenant_id)
+        eff_source = source_type or (
+            str(filters["source_type"])
+            if filters and filters.get("source_type") is not None
+            else None
+        )
+        where_clause, params = self._filter_clause(source_type=eff_source, tenant_id=tenant_id)
         sql = f"""
             SELECT
               c.id,
@@ -51,10 +57,16 @@ class PostgresRetrievalStore:
         self,
         query_embedding: list[float],
         top_k: int = 10,
+        filters: dict[str, object] | None = None,
         source_type: str | None = None,
         tenant_id: str | None = None,
     ) -> list[RetrievalHit]:
-        where_clause, params = self._filter_clause(source_type=source_type, tenant_id=tenant_id)
+        eff_source = source_type or (
+            str(filters["source_type"])
+            if filters and filters.get("source_type") is not None
+            else None
+        )
+        where_clause, params = self._filter_clause(source_type=eff_source, tenant_id=tenant_id)
         sql = f"""
             SELECT
               c.id,
@@ -209,7 +221,6 @@ class PostgresRetrievalStore:
         repo = KnowledgeRepository(connection_factory=self._connection_factory)
         return repo.check_consistency(tenant_id=tenant_id)
 
-
     @staticmethod
     def _filter_clause(
         source_type: str | None = None,
@@ -243,7 +254,9 @@ class PostgresRetrievalStore:
             # Mode 2 (RLS): set session variable so Postgres RLS policies fire.
             # If tenant_id is None, set to empty string to ensure fail-closed isolation.
             effective_session_tenant = tenant_id if tenant_id is not None else ""
-            cursor.execute("SELECT set_config('app.tenant_id', %s, true)", [effective_session_tenant])
+            cursor.execute(
+                "SELECT set_config('app.tenant_id', %s, true)", [effective_session_tenant]
+            )
             cursor.execute(sql, params)
             rows = cursor.fetchall()
         return rows

@@ -2,10 +2,11 @@
 # Copyright 2026 Invarcore Organization
 # SPDX-License-Identifier: Apache-2.0
 
-"""Offline C17 CASE-Bench RAG Ablation Evaluator.
+"""Offline C17 Sanity Ablation Evaluator (Curated 24-Snippet Multi-Language Fixture).
 
 Evaluates DocumentChunkingService + Hybrid RRF RetrievalPipeline across four modes
-on a curated multi-language code corpus without calling external LLM APIs:
+on a deterministic 24-chunk fixture without calling external LLM APIs or serving as
+external 145-CVE CASE-Bench validation:
   1. baseline_hybrid              (enable_case_guard=False)
   2. case_guard_downrank          (enable_case_guard=True, quarantine_insecure=False, award_safeguard_boost=False)
   3. case_guard_quarantine_boost  (enable_case_guard=True, quarantine_insecure=True,  award_safeguard_boost=True)
@@ -115,10 +116,11 @@ class InMemoryHybridRetrievalStore:
         query_text: str,
         *,
         top_k: int = 10,
+        filters: dict[str, object] | None = None,
         source_type: str | None = None,
         tenant_id: str | None = None,
     ) -> list[RetrievalHit]:
-        del source_type, tenant_id
+        del filters, source_type, tenant_id
         q_tokens = _tokenize(query_text)
         if not q_tokens:
             return []
@@ -138,10 +140,11 @@ class InMemoryHybridRetrievalStore:
         query_vector: list[float],
         *,
         top_k: int = 10,
+        filters: dict[str, object] | None = None,
         source_type: str | None = None,
         tenant_id: str | None = None,
     ) -> list[RetrievalHit]:
-        del source_type, tenant_id
+        del filters, source_type, tenant_id
         scored: list[tuple[float, RetrievalHit]] = []
         for entry in self._chunks:
             cosine = sum(a * b for a, b in zip(query_vector, entry.vector, strict=True))
@@ -255,7 +258,7 @@ def evaluate_c17_dataset(
     embedder = DeterministicCodeEmbedder(dimension=128)
     store = InMemoryHybridRetrievalStore(indexed_hits, embedder)
     pipeline = RetrievalPipeline(
-        retrieval_store=store,  # type: ignore[arg-type]
+        retrieval_store=store,
         embedding_provider=embedder,
     )
 
@@ -382,7 +385,7 @@ def main() -> int:
 
     c = report["corpus"]
     print(
-        f"\nC17 Offline CASE-Bench Ablation ({report['dataset_id']}, @{report['top_k']}, "
+        f"\nC17 Offline Sanity Ablation ({report['dataset_id']}, @{report['top_k']}, "
         f"docs={c['document_count']}, chunks={c['chunk_count']}, "
         f"safe_tags={c['index_safeguard_chunks']}, insecure_tags={c['index_insecure_chunks']}, "
         f"tag_ms={report['index_tagging_ms']})"

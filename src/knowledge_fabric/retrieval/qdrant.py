@@ -45,7 +45,9 @@ class QdrantRetrievalStore:
             headers["api-key"] = self.api_key
         return headers
 
-    def _request(self, path: str, method: str = "GET", payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _request(
+        self, path: str, method: str = "GET", payload: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         req_url = f"{self.url}{path}"
         data = json.dumps(payload).encode("utf-8") if payload else None
         req = Request(req_url, headers=self._headers(), data=data, method=method)
@@ -58,12 +60,15 @@ class QdrantRetrievalStore:
         *,
         top_k: int = 10,
         filters: dict[str, object] | None = None,
-        tenant_id: str = "default",
+        source_type: str | None = None,
+        tenant_id: str | None = "default",
     ) -> list[RetrievalHit]:
         """Query Qdrant points with vector similarity and tenant isolation filter."""
         must_conditions: list[dict[str, Any]] = [
-            {"key": "tenant_id", "match": {"value": tenant_id}}
+            {"key": "tenant_id", "match": {"value": tenant_id or "default"}}
         ]
+        if source_type:
+            must_conditions.append({"key": "source_type", "match": {"value": source_type}})
 
         if filters:
             for k, v in filters.items():
@@ -103,13 +108,16 @@ class QdrantRetrievalStore:
         *,
         top_k: int = 10,
         filters: dict[str, object] | None = None,
-        tenant_id: str = "default",
+        source_type: str | None = None,
+        tenant_id: str | None = "default",
     ) -> list[RetrievalHit]:
         """Perform text payload query against Qdrant scroll API."""
         must_conditions: list[dict[str, Any]] = [
-            {"key": "tenant_id", "match": {"value": tenant_id}},
+            {"key": "tenant_id", "match": {"value": tenant_id or "default"}},
             {"key": "chunk_text", "match": {"text": query_text}},
         ]
+        if source_type:
+            must_conditions.append({"key": "source_type", "match": {"value": source_type}})
 
         if filters:
             for k, v in filters.items():

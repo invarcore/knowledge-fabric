@@ -281,6 +281,7 @@ class RetrievalPipeline:
 
         case_guard_summary: dict[str, Any] | None = None
         if enable_case_guard:
+            boost_ratio = 0.96 if effective_strategy == "hybrid" else None
             reranked, case_guard_summary = self._apply_case_guard_to_hybrid_hits(
                 reranked,
                 top_k=safe_top_k,
@@ -289,6 +290,7 @@ class RetrievalPipeline:
                 award_safeguard_boost=award_safeguard_boost,
                 safeguard_boost=safeguard_boost,
                 insecure_penalty=insecure_penalty,
+                boost_min_score_ratio=boost_ratio,
             )
 
         latency_ms = int((perf_counter() - start) * 1000)
@@ -555,6 +557,7 @@ class RetrievalPipeline:
         award_safeguard_boost: bool,
         safeguard_boost: float,
         insecure_penalty: float | None,
+        boost_min_score_ratio: float | None = None,
     ) -> tuple[list[HybridHit], dict[str, Any]]:
         """Run CASE-Guard over HybridHit candidates and return top_k hits plus summary telemetry."""
         reranked_chunks = rerank_chunks_for_case_bench(
@@ -564,6 +567,7 @@ class RetrievalPipeline:
             award_safeguard_boost=award_safeguard_boost,
             safeguard_boost=safeguard_boost,
             insecure_penalty=insecure_penalty,
+            boost_min_score_ratio=boost_min_score_ratio,
         )
 
         guarded: list[HybridHit] = []

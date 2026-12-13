@@ -288,7 +288,7 @@ def test_case_guard_knowledge_fabric_ast_chunking_and_reranker_wiring(tmp_path: 
     penalizer = CaseGuardReranker(quarantine_insecure=False)
     raw_out = penalizer.rerank("shell helper", [hit_insec, hit_safe], top_n=2)
     assert [h.chunk_id for h in raw_out] == [1, 2]
-    assert raw_out[1].score == round(0.95 * 0.15, 6)
+    assert raw_out[1].score == round(0.95 * 0.25, 6)
 
 
 def test_syntax_error_fallback_and_dotted_name_edge_cases() -> None:

@@ -111,6 +111,13 @@ UNSAFE_CALLS_DIRECT: dict[str, tuple[str, str]] = {
     "yaml.unsafe_load": ("yaml:unsafe_load", "call:yaml.unsafe_load"),
     "yaml.unsafe_load_all": ("yaml:unsafe_load_all", "call:yaml.unsafe_load_all"),
     "tempfile.mktemp": ("tempfile:mktemp", "call:tempfile.mktemp"),
+    "xml.etree.ElementTree.fromstring": ("xml:xxe_unsafe_parser", "call:et.fromstring"),
+    "xml.etree.ElementTree.parse": ("xml:xxe_unsafe_parser", "call:et.parse"),
+    "ElementTree.fromstring": ("xml:xxe_unsafe_parser", "call:et.fromstring"),
+    "ElementTree.parse": ("xml:xxe_unsafe_parser", "call:et.parse"),
+    "ET.fromstring": ("xml:xxe_unsafe_parser", "call:et.fromstring"),
+    "ET.parse": ("xml:xxe_unsafe_parser", "call:et.parse"),
+    "xml.dom.minidom.parseString": ("xml:xxe_unsafe_parser", "call:minidom.parseString"),
 }
 
 UNSAFE_CALL_PREFIXES: tuple[tuple[str, str], ...] = (
@@ -151,6 +158,72 @@ NON_PYTHON_INSECURE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         "builtin:getattr_unsafe",
     ),
     (re.compile(r"\bexec\s*\("), "builtin:exec"),
+    # Go insecure CVE sinks
+    (
+        re.compile(r'\bexec\.Command\s*\(\s*"(?:sh|bash|/bin/sh|/bin/bash)"\s*,\s*"-c"'),
+        "go:exec_shell",
+    ),
+    (re.compile(r"\bInsecureSkipVerify\s*:\s*true\b"), "go:tls_insecure_skip_verify"),
+    (re.compile(r"\b(?:md5|sha1)\.(?:New|Sum)\s*\("), "go:weak_crypto"),
+    (
+        re.compile(
+            r'\bfmt\.Sprintf\s*\(\s*"[^"]*\b(?:SELECT|INSERT|UPDATE|DELETE)\b',
+            re.IGNORECASE,
+        ),
+        "go:sql_dynamic_query",
+    ),
+    # JS/TS insecure CVE sinks
+    (re.compile(r"\brejectUnauthorized\s*:\s*false\b"), "non_py:tls_reject_unauthorized_false"),
+    (
+        re.compile(
+            r"\b\w+\.(?:query|raw)\s*\(\s*['\"][^'\"]*\b(?:SELECT|INSERT|UPDATE|DELETE)\b[^'\"]*['\"]\s*\+",
+            re.IGNORECASE,
+        ),
+        "non_py:sql_concat_injection",
+    ),
+    (
+        re.compile(r"\.extractall\s*\((?!.*filter\s*=)[^)]*\)"),
+        "archive:unsafe_extractall",
+    ),
+)
+
+_POLYGLOT_SAFEGUARD_EXTS: tuple[str, ...] = (".go", ".ts", ".tsx", ".js", ".jsx")
+
+_POLYGLOT_SAFEGUARD_PATTERNS: tuple[tuple[re.Pattern[str], re.Pattern[str], str], ...] = (
+    # (primary_security_construct, substantive_check_or_reject, signal_label)
+    (
+        re.compile(r"\b(?:hmac\.Equal|subtle\.ConstantTimeCompare|crypto\.timingSafeEqual)\s*\("),
+        re.compile(r"\b(?:if|return|throw)\b"),
+        "polyglot:constant_time_compare",
+    ),
+    (
+        re.compile(r"\bDOMPurify\.sanitize\s*\(|\bescapeHtml|\breplace\s*\(\s*/&/g"),
+        re.compile(r"\b(?:return|const|export)\b"),
+        "polyglot:html_sanitization",
+    ),
+    (
+        re.compile(r"\$\d+|\?\s*[,)]"),
+        re.compile(r"\b(?:QueryContext|ExecContext|pool\.query|db\.query|prepare)\b"),
+        "polyglot:parameterized_sql",
+    ),
+    (
+        re.compile(r"\b(?:filepath\.Clean|path\.resolve)\b"),
+        re.compile(r"\b(?:strings\.HasPrefix|startsWith)\b"),
+        "polyglot:path_containment",
+    ),
+    (
+        re.compile(
+            r"\b(?:allowed(?:Bins|Binaries|Commands|Tools)|ALLOWED_BINARIES|allowlist)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(r"\b(?:errors\.New|fmt\.Errorf|throw\s+new|return\s+false)\b"),
+        "polyglot:command_allowlist",
+    ),
+    (
+        re.compile(r"\brejectUnauthorized\s*:\s*true\b|\bMinVersion\s*:\s*tls\.VersionTLS1[23]\b"),
+        re.compile(r"\b(?:https\.Agent|tls\.Config)\b"),
+        "polyglot:tls_strict_verify",
+    ),
 )
 
 _TEST_OR_DOC_URI_RE = re.compile(
@@ -501,6 +574,13 @@ class _CaseGuardASTVisitor(ast.NodeVisitor):
                     self.insecure_signals.add("builtin:getattr_unsafe_attr")
                     self.insecure_signals.add("builtin:getattr_unsafe")
 
+            if leaf == "extractall" and not any(kw.arg == "filter" for kw in node.keywords):
+                self.insecure_signals.add("archive:unsafe_extractall")
+
+            if d.startswith("defusedxml."):
+                self.safeguard_signals.add("xml:defusedxml")
+                self.has_substantive_safeguard = True
+
             if leaf == "compare_digest":
                 self.safeguard_signals.add("crypto:compare_digest")
                 self.safeguard_signals.add("safe_call:hmac.compare_digest")
@@ -599,7 +679,7 @@ def classify_code_chunk_security(
             ):
                 safeguards.add(f"symbol:{symbol_name}")
     else:
-        # Unparseable: scan polyglot AND Python patterns; never earn a safeguard boost.
+        # Unparseable: scan polyglot AND Python patterns; Python fragments NEVER earn safeguard boost.
         for raw_line in dedented.splitlines():
             stripped = raw_line.strip()
             if not stripped or stripped.startswith(("#", "//")):
@@ -607,6 +687,11 @@ def classify_code_chunk_security(
             for pat, label in NON_PYTHON_INSECURE_PATTERNS:
                 if pat.search(stripped):
                     insecure.add(label)
+        uri_lower = (source_uri or "").lower()
+        if (not insecure) and uri_lower.endswith(_POLYGLOT_SAFEGUARD_EXTS):
+            for construct_re, check_re, label in _POLYGLOT_SAFEGUARD_PATTERNS:
+                if construct_re.search(dedented) and check_re.search(dedented):
+                    safeguards.add(label)
 
     is_insecure = bool(insecure)
     is_safeguard = (not is_insecure) and bool(safeguards)

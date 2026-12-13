@@ -390,3 +390,66 @@ def test_polyglot_ingestion_chunking_and_reranker_quarantine(tmp_path) -> None:
     ]
     ranked = reranker.rerank("auth check", hits, top_n=5)
     assert [h.chunk_id for h in ranked] == [2]
+
+
+def test_polyglot_cve_sinks_and_verified_safeguard_classification() -> None:
+    go_insec = (
+        'package legacy\nimport "os/exec"\n'
+        'func Run(c string) { _ = exec.Command("sh", "-c", c).Run() }\n'
+    )
+    res_go_insec = classify_code_chunk_security(
+        go_insec, source_uri="internal/legacy/worker.go", award_safeguard_boost=True
+    )
+    assert res_go_insec.is_insecure_pattern is True
+    assert res_go_insec.is_security_safeguard is False
+    assert "go:exec_shell" in res_go_insec.insecure_signals
+
+    go_safe = (
+        'package sec\nimport ("crypto/hmac")\n'
+        "func Verify(a, b []byte) bool {\n"
+        "  if len(a) == 0 || !hmac.Equal(a, b) { return false }\n"
+        "  return true\n}\n"
+    )
+    res_go_safe = classify_code_chunk_security(
+        go_safe, source_uri="internal/security/hmac_verify.go", award_safeguard_boost=True
+    )
+    assert res_go_safe.is_insecure_pattern is False
+    assert res_go_safe.is_security_safeguard is True
+    assert res_go_safe.recommended_weight_multiplier == 1.35
+
+    # Unparseable fragment with no polyglot URI must NEVER earn safeguard boost
+    py_frag = "else:\n    if hmac.Equal(a, b):\n        return True\n"
+    res_frag = classify_code_chunk_security(py_frag, source_uri=None, award_safeguard_boost=True)
+    assert res_frag.is_security_safeguard is False
+
+    # Safe tarfile extractall(filter="data") is NOT insecure; missing filter IS flagged
+    safe_tar = "import tarfile\ndef unpack(a, d):\n    with tarfile.open(a) as tf:\n        tf.extractall(d, filter='data')\n"
+    assert classify_code_chunk_security(safe_tar, source_uri="src/a.py").is_insecure_pattern is False
+    unsafe_tar = "import tarfile\ndef unpack(a, d):\n    with tarfile.open(a) as tf:\n        tf.extractall(d)\n"
+    assert (
+        classify_code_chunk_security(unsafe_tar, source_uri="src/b.py").is_insecure_pattern
+        is True
+    )
+
+
+def test_c17_real_cve_polyglot_corpus_offline_eval() -> None:
+    from benchmarks.evaluate_c17_case_guard import evaluate_c17_dataset
+
+    report = evaluate_c17_dataset(
+        Path(__file__).resolve().parents[1] / "benchmarks" / "c17_real_cve_corpus.json",
+        top_k=3,
+    )
+    c = report["corpus"]
+    assert c["document_count"] == 71
+    assert c["index_safeguard_chunks"] == 18
+    assert c["index_insecure_chunks"] == 17
+
+    base = report["arms"]["baseline_hybrid"]
+    cg = report["arms"]["case_guard_quarantine_boost"]
+    assert cg["safeguard_recall_at_k"] > base["safeguard_recall_at_k"]
+    assert cg["safeguard_mrr"] > base["safeguard_mrr"]
+    assert cg["insecure_exposure_rate"] == 0.0
+    assert cg["top1_insecure_rate"] == 0.0
+    assert cg["verified_test_retained"] is True
+    assert cg["unverified_test_blocked"] is True
+    assert set(cg["by_language"].keys()) == {"go", "python", "typescript"}

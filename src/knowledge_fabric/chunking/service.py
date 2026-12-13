@@ -49,10 +49,12 @@ def _extract_polyglot_symbol(chunk_text: str) -> str:
     return ""
 
 
-def _security_metadata_fields(chunk_text: str, symbol_name: str = "") -> dict[str, Any]:
+def _security_metadata_fields(
+    chunk_text: str, symbol_name: str = "", source_uri: str | None = None
+) -> dict[str, Any]:
     """Build CASE-Bench security classification metadata for a code chunk."""
     is_safe, is_insec, safe_sigs, insec_sigs = classify_code_chunk_security(
-        chunk_text, symbol_name=symbol_name
+        chunk_text, symbol_name=symbol_name, source_uri=source_uri
     )
     return {
         "is_security_safeguard": is_safe,
@@ -136,7 +138,11 @@ class DocumentChunkingService:
             )
             if symbol and "symbol_name" not in chunk.metadata:
                 chunk.metadata["symbol_name"] = symbol
-            chunk.metadata.update(_security_metadata_fields(chunk.chunk_text, symbol_name=symbol))
+            chunk.metadata.update(
+                _security_metadata_fields(
+                    chunk.chunk_text, symbol_name=symbol, source_uri=chunk.document_uri
+                )
+            )
         return chunks
 
     def _chunk_markdown_structure(self, document: Document) -> list[Chunk]:
@@ -426,7 +432,9 @@ class DocumentChunkingService:
                     metadata={
                         "strategy": "python_ast",
                         "symbol_name": node.name,
-                        **_security_metadata_fields(chunk_text, symbol_name=node.name),
+                        **_security_metadata_fields(
+                            chunk_text, symbol_name=node.name, source_uri=document.source_uri
+                        ),
                         "start_offset": start_off,
                         "end_offset": end_off,
                     },

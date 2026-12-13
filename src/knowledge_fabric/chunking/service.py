@@ -29,6 +29,26 @@ _CODE_FORMATS = frozenset(
 _CODE_URI_EXTENSIONS = (".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs")
 
 
+_POLYGLOT_SYMBOL_RE = re.compile(
+    r"^\s*(?:export\s+)?(?:async\s+)?(?:function\s+([A-Za-z_]\w*)"
+    r"|(?:const|let|var)\s+([A-Za-z_]\w*)\s*="
+    r"|func\s+(?:\([^)]+\)\s*)?([A-Za-z_]\w*)"
+    r"|(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*))",
+    re.MULTILINE,
+)
+
+
+def _extract_polyglot_symbol(chunk_text: str) -> str:
+    """Extract the leading function/symbol identifier for non-Python code chunks."""
+    match = _POLYGLOT_SYMBOL_RE.search(chunk_text)
+    if not match:
+        return ""
+    for group in match.groups():
+        if group:
+            return group
+    return ""
+
+
 def _security_metadata_fields(chunk_text: str, symbol_name: str = "") -> dict[str, Any]:
     """Build CASE-Bench security classification metadata for a code chunk."""
     is_safe, is_insec, safe_sigs, insec_sigs = classify_code_chunk_security(
@@ -111,7 +131,12 @@ class DocumentChunkingService:
 
     def _annotate_code_chunks(self, chunks: list[Chunk]) -> list[Chunk]:
         for chunk in chunks:
-            chunk.metadata.update(_security_metadata_fields(chunk.chunk_text))
+            symbol = str(
+                chunk.metadata.get("symbol_name") or _extract_polyglot_symbol(chunk.chunk_text)
+            )
+            if symbol and "symbol_name" not in chunk.metadata:
+                chunk.metadata["symbol_name"] = symbol
+            chunk.metadata.update(_security_metadata_fields(chunk.chunk_text, symbol_name=symbol))
         return chunks
 
     def _chunk_markdown_structure(self, document: Document) -> list[Chunk]:

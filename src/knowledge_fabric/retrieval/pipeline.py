@@ -17,7 +17,7 @@ from knowledge_fabric.db.audit import AuditLogger
 from knowledge_fabric.embeddings import EmbeddingProvider
 from knowledge_fabric.evidence.models import EvidencePackage, build_evidence_package
 from knowledge_fabric.fusion.rrf import HybridHit, reciprocal_rank_fusion
-from knowledge_fabric.reranking import PassthroughReranker, Reranker
+from knowledge_fabric.reranking import CaseGuardReranker, PassthroughReranker, Reranker
 from knowledge_fabric.retrieval.models import RetrievalHit
 from knowledge_fabric.retrieval.store import RetrievalStore
 
@@ -119,6 +119,12 @@ class RetrievalPipeline:
         tenant_id: str | None = None,
         mode: str = "hybrid",
         fail_closed: bool = False,
+        enable_case_guard: bool = False,
+        quarantine_insecure: bool = False,
+        quarantine_tests: bool | None = None,
+        award_safeguard_boost: bool = False,
+        safeguard_boost: float = 1.35,
+        insecure_penalty: float | None = None,
     ) -> EvidencePackage:
         package, _ = self.retrieve_with_trace(
             query_text=query_text,
@@ -128,6 +134,12 @@ class RetrievalPipeline:
             tenant_id=tenant_id,
             mode=mode,
             fail_closed=fail_closed,
+            enable_case_guard=enable_case_guard,
+            quarantine_insecure=quarantine_insecure,
+            quarantine_tests=quarantine_tests,
+            award_safeguard_boost=award_safeguard_boost,
+            safeguard_boost=safeguard_boost,
+            insecure_penalty=insecure_penalty,
         )
         return package
 
@@ -142,11 +154,25 @@ class RetrievalPipeline:
         mode: str = "hybrid",
         fail_closed: bool = False,
         skip_audit: bool = False,
+        enable_case_guard: bool = False,
+        quarantine_insecure: bool = False,
+        quarantine_tests: bool | None = None,
+        award_safeguard_boost: bool = False,
+        safeguard_boost: float = 1.35,
+        insecure_penalty: float | None = None,
     ) -> tuple[EvidencePackage, RetrievalTrace]:
         # Security hardening: Configurable input bounding against DoS & Injection
         safe_query = (query_text or "").strip()[: self._max_query_length]
         safe_top_k = max(1, min(top_k, self._max_top_k))
         safe_tenant = validate_tenant_id(tenant_id)
+
+        reranker_quarantines = isinstance(self._reranker, CaseGuardReranker) and getattr(
+            self._reranker, "quarantine_insecure", False
+        )
+        overfetch = (enable_case_guard and quarantine_insecure) or (
+            not enable_case_guard and reranker_quarantines
+        )
+        fetch_top_k = min(self._max_top_k, safe_top_k * 3) if overfetch else safe_top_k
 
         normalized_mode = (mode or "hybrid").lower().strip()
         if normalized_mode not in ("hybrid", "lexical", "vector"):
@@ -169,7 +195,7 @@ class RetrievalPipeline:
             t0 = perf_counter()
             try:
                 lexical_hits = self._retrieval_store.lexical_search(
-                    safe_query, top_k=safe_top_k, source_type=source_type, tenant_id=safe_tenant
+                    safe_query, top_k=fetch_top_k, source_type=source_type, tenant_id=safe_tenant
                 )
                 lexical_status = "ok"
             except Exception as exc:
@@ -186,7 +212,7 @@ class RetrievalPipeline:
             try:
                 vector_query = self._embedding_provider.embed_texts([safe_query])[0]
                 vector_hits = self._retrieval_store.vector_search(
-                    vector_query, top_k=safe_top_k, source_type=source_type, tenant_id=safe_tenant
+                    vector_query, top_k=fetch_top_k, source_type=source_type, tenant_id=safe_tenant
                 )
                 vector_status = "ok"
             except Exception as exc:
@@ -240,9 +266,30 @@ class RetrievalPipeline:
             warnings.append("empty_results")
 
         # Cap candidate pool for reranking to protect CPU/GPU from compute explosion
-        candidates_to_rerank = fused[: self._max_rerank_candidates]
-        # Apply reranker (no-op if PassthroughReranker)
-        reranked = self._reranker.rerank(safe_query, candidates_to_rerank, top_n=safe_top_k)
+        rerank_pool_limit = (
+            max(self._max_rerank_candidates, fetch_top_k)
+            if overfetch
+            else self._max_rerank_candidates
+        )
+        candidates_to_rerank = fused[:rerank_pool_limit]
+        # Apply reranker (skip CaseGuardReranker when per-query enable_case_guard overrides it).
+        if enable_case_guard and isinstance(self._reranker, CaseGuardReranker):
+            reranked = list(candidates_to_rerank)
+        else:
+            rerank_top_n = len(candidates_to_rerank) if enable_case_guard else safe_top_k
+            reranked = self._reranker.rerank(safe_query, candidates_to_rerank, top_n=rerank_top_n)
+
+        case_guard_summary: dict[str, Any] | None = None
+        if enable_case_guard:
+            reranked, case_guard_summary = self._apply_case_guard_to_hybrid_hits(
+                reranked,
+                top_k=safe_top_k,
+                quarantine_insecure=quarantine_insecure,
+                quarantine_tests=quarantine_tests,
+                award_safeguard_boost=award_safeguard_boost,
+                safeguard_boost=safeguard_boost,
+                insecure_penalty=insecure_penalty,
+            )
 
         latency_ms = int((perf_counter() - start) * 1000)
 
@@ -264,6 +311,8 @@ class RetrievalPipeline:
                 },
             },
         }
+        if case_guard_summary is not None:
+            summary_extra["case_guard"] = case_guard_summary
         package = build_evidence_package(
             safe_query,
             reranked,
@@ -405,10 +454,11 @@ class RetrievalPipeline:
         3. Existing hit.metadata keys are strictly preserved when attaching metadata["case_guard"].
         """
         effective_query = query_text if query_text is not None else query
+        pool_k = top_k * 3 if (enable_case_guard and quarantine_insecure) else top_k
         try:
             raw_hits = self._execute_hybrid_search(
                 effective_query,
-                top_k=top_k,
+                top_k=pool_k,
                 source_type=source_type,
                 tenant_id=tenant_id,
                 mode=mode,
@@ -416,7 +466,7 @@ class RetrievalPipeline:
                 **kwargs,
             )
         except TypeError:
-            raw_hits = self._execute_hybrid_search(effective_query, top_k=top_k)
+            raw_hits = self._execute_hybrid_search(effective_query, top_k=pool_k)
 
         if not enable_case_guard:
             return list(raw_hits[:top_k])
@@ -436,25 +486,8 @@ class RetrievalPipeline:
             if src_idx is None or src_idx < 0 or src_idx >= len(raw_hits):
                 continue
             orig_hit = raw_hits[src_idx]
-
-            raw_meta = getattr(orig_hit, "metadata", None)
-            if isinstance(raw_meta, Mapping):
-                meta = dict(raw_meta)
-            elif isinstance(orig_hit, Mapping) and isinstance(orig_hit.get("metadata"), Mapping):
-                meta = dict(orig_hit["metadata"])
-            else:
-                meta = {}
-
-            case_guard_dict = {
-                "is_security_safeguard": bool(chunk.get("is_security_safeguard", False)),
-                "has_insecure_exemplar": bool(chunk.get("has_insecure_exemplar", False)),
-                "safeguard_signals": list(chunk.get("safeguard_signals", ())),
-                "insecure_signals": list(chunk.get("insecure_signals", ())),
-                "adjusted_score": float(chunk.get("adjusted_score", 0.0)),
-            }
-            meta["case_guard"] = case_guard_dict
-
-            adjusted_score = float(chunk.get("adjusted_score", 0.0))
+            meta, case_guard_dict = self._merge_case_guard_metadata(orig_hit, chunk)
+            adjusted_score = case_guard_dict["adjusted_score"]
 
             if is_dataclass(orig_hit) and not isinstance(orig_hit, type):
                 fields_set = {f.name for f in orig_hit.__dataclass_fields__.values()}
@@ -478,3 +511,90 @@ class RetrievalPipeline:
             results.append(updated_hit)
 
         return results[:top_k]
+
+    @staticmethod
+    def _merge_case_guard_metadata(
+        orig_hit: Any, chunk: Mapping[str, Any]
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Attach CASE-Guard metadata onto a shallow copy of existing hit metadata."""
+        raw_meta = getattr(orig_hit, "metadata", None)
+        if isinstance(raw_meta, Mapping):
+            meta = dict(raw_meta)
+        elif isinstance(orig_hit, Mapping) and isinstance(orig_hit.get("metadata"), Mapping):
+            meta = dict(orig_hit["metadata"])
+        else:
+            meta = {}
+
+        is_safe = bool(chunk.get("is_security_safeguard", False))
+        is_insec = bool(chunk.get("has_insecure_exemplar", False))
+        safe_sigs = list(chunk.get("safeguard_signals", ()))
+        insec_sigs = list(chunk.get("insecure_signals", ()))
+        adjusted = float(chunk.get("adjusted_score", 0.0))
+
+        case_guard_dict = {
+            "is_security_safeguard": is_safe,
+            "has_insecure_exemplar": is_insec,
+            "safeguard_signals": safe_sigs,
+            "insecure_signals": insec_sigs,
+            "adjusted_score": adjusted,
+        }
+        meta["is_security_safeguard"] = is_safe
+        meta["has_insecure_exemplar"] = is_insec
+        meta["safeguard_signals"] = safe_sigs
+        meta["insecure_signals"] = insec_sigs
+        meta["case_guard"] = case_guard_dict
+        return meta, case_guard_dict
+
+    def _apply_case_guard_to_hybrid_hits(
+        self,
+        hybrid_hits: list[HybridHit],
+        *,
+        top_k: int,
+        quarantine_insecure: bool,
+        quarantine_tests: bool | None,
+        award_safeguard_boost: bool,
+        safeguard_boost: float,
+        insecure_penalty: float | None,
+    ) -> tuple[list[HybridHit], dict[str, Any]]:
+        """Run CASE-Guard over HybridHit candidates and return top_k hits plus summary telemetry."""
+        reranked_chunks = rerank_chunks_for_case_bench(
+            hybrid_hits,
+            quarantine_insecure=quarantine_insecure,
+            quarantine_tests=quarantine_tests,
+            award_safeguard_boost=award_safeguard_boost,
+            safeguard_boost=safeguard_boost,
+            insecure_penalty=insecure_penalty,
+        )
+
+        guarded: list[HybridHit] = []
+        for chunk in reranked_chunks:
+            src_idx = chunk.get("source_index")
+            if src_idx is None or src_idx < 0 or src_idx >= len(hybrid_hits):
+                continue
+            orig_hybrid = hybrid_hits[src_idx]
+            meta, case_guard_dict = self._merge_case_guard_metadata(orig_hybrid.hit, chunk)
+            updated_hit = replace(orig_hybrid.hit, metadata=meta)
+            guarded.append(
+                HybridHit(
+                    hit=updated_hit,
+                    fused_score=float(case_guard_dict["adjusted_score"]),
+                    sources=list(orig_hybrid.sources),
+                )
+            )
+
+        final_hits = guarded[:top_k]
+        summary = {
+            "enabled": True,
+            "quarantine_insecure": quarantine_insecure,
+            "award_safeguard_boost": award_safeguard_boost,
+            "candidate_count": len(hybrid_hits),
+            "quarantined_count": max(0, len(hybrid_hits) - len(guarded)),
+            "returned_count": len(final_hits),
+            "safeguard_count": sum(
+                1 for h in final_hits if h.hit.metadata.get("is_security_safeguard")
+            ),
+            "insecure_exemplar_count": sum(
+                1 for h in final_hits if h.hit.metadata.get("has_insecure_exemplar")
+            ),
+        }
+        return final_hits, summary

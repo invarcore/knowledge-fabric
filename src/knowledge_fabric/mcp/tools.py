@@ -39,8 +39,12 @@ class KnowledgeFabricMCPTools:
         """
         result: dict[str, object] = {
             "status": "ok",
-            "embedding_provider": type(self._embedding_provider).__name__ if self._embedding_provider else "unknown",
-            "embedding_dimension": self._embedding_provider.dimension if self._embedding_provider else None,
+            "embedding_provider": type(self._embedding_provider).__name__
+            if self._embedding_provider
+            else "unknown",
+            "embedding_dimension": self._embedding_provider.dimension
+            if self._embedding_provider
+            else None,
             "mock_warning": isinstance(self._embedding_provider, _get_mock_provider_type()),
         }
 
@@ -67,6 +71,7 @@ class KnowledgeFabricMCPTools:
                 if self._embedding_provider:
                     try:
                         from knowledge_fabric.db.dimension_guard import check_embedding_dimension
+
                         check_embedding_dimension(
                             conn,
                             provider_dimension=self._embedding_provider.dimension,
@@ -103,14 +108,10 @@ class KnowledgeFabricMCPTools:
 
         try:
             rows = self._retrieval_store.list_sources_for_tenant(tenant_id=tenant_id)
-            sources = [
-                {"source_type": str(row[0]), "document_count": int(row[1])}
-                for row in rows
-            ]
+            sources = [{"source_type": str(row[0]), "document_count": int(row[1])} for row in rows]
             return {"sources": sources, "total_source_types": len(sources)}
         except Exception as exc:
             return {"sources": [], "error": str(exc)}
-
 
     def retrieve_evidence(
         self,
@@ -121,7 +122,17 @@ class KnowledgeFabricMCPTools:
         tenant_id: str | None = None,
         mode: str = "hybrid",
         format: str = "json",
+        enable_case_guard: bool = False,
+        quarantine_insecure: bool = False,
+        award_safeguard_boost: bool = False,
     ) -> dict[str, object]:
+        extra_kwargs: dict[str, Any] = {}
+        if enable_case_guard or quarantine_insecure or award_safeguard_boost:
+            extra_kwargs = {
+                "enable_case_guard": enable_case_guard,
+                "quarantine_insecure": quarantine_insecure,
+                "award_safeguard_boost": award_safeguard_boost,
+            }
         package = self._retrieval_pipeline.retrieve_evidence(
             query_text=query_text,
             top_k=top_k,
@@ -129,6 +140,7 @@ class KnowledgeFabricMCPTools:
             trace_id=trace_id,
             tenant_id=tenant_id,
             mode=mode,
+            **extra_kwargs,
         )
         norm_format = (format or "json").lower().strip()
         if norm_format == "markdown":
@@ -203,4 +215,5 @@ class KnowledgeFabricMCPTools:
 def _get_mock_provider_type() -> type:
     """Lazy import to avoid circular dependency in type checks."""
     from knowledge_fabric.embeddings.providers import MockEmbeddingProvider
+
     return MockEmbeddingProvider

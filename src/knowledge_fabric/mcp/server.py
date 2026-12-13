@@ -54,7 +54,6 @@ def build_tools_from_settings(settings: Settings) -> KnowledgeFabricMCPTools:
     )
 
 
-
 def _require_tenant(tenant_id: str | None, default_tenant: str | None = None) -> str:
     effective_tenant = validate_tenant_id(
         tenant_id or os.environ.get("KF_DEFAULT_TENANT") or default_tenant or None
@@ -108,6 +107,9 @@ def create_mcp_server(tools: KnowledgeFabricMCPTools, default_tenant: str | None
         tenant_id: str | None = None,
         mode: str = "hybrid",
         format: str = "json",
+        enable_case_guard: bool = False,
+        quarantine_insecure: bool = False,
+        award_safeguard_boost: bool = False,
     ) -> dict[str, object]:
         """Execute evidence retrieval across indexed content.
 
@@ -121,8 +123,18 @@ def create_mcp_server(tools: KnowledgeFabricMCPTools, default_tenant: str | None
           or 'vector' (semantic embeddings only).
         - format: Output presentation format: 'json' (standard payload), 'compact' (deduplicated token-efficient JSON),
           or 'markdown' (ready-to-cite markdown text). Default is 'json'.
+        - enable_case_guard: Enable CASE-Bench security classification and scoring over retrieved code chunks.
+        - quarantine_insecure: Exclude unexempted insecure exemplars when CASE-Guard is enabled.
+        - award_safeguard_boost: Boost verified security safeguard helpers when CASE-Guard is enabled.
         """
         effective_tenant = _require_tenant(tenant_id, default_tenant=default_tenant)
+        extra_kwargs: dict[str, Any] = {}
+        if enable_case_guard or quarantine_insecure or award_safeguard_boost:
+            extra_kwargs = {
+                "enable_case_guard": enable_case_guard,
+                "quarantine_insecure": quarantine_insecure,
+                "award_safeguard_boost": award_safeguard_boost,
+            }
         return tools.retrieve_evidence(
             query_text=query_text,
             top_k=top_k,
@@ -131,6 +143,7 @@ def create_mcp_server(tools: KnowledgeFabricMCPTools, default_tenant: str | None
             tenant_id=effective_tenant,
             mode=mode,
             format=format,
+            **extra_kwargs,
         )
 
     @server.tool(name="get_document")
@@ -210,4 +223,3 @@ def run_mcp_server(settings_path: str = "config/settings.yaml") -> None:
 
 if __name__ == "__main__":
     run_mcp_server()
-

@@ -34,7 +34,10 @@ import urllib.request
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
-from knowledge_fabric.chunking.case_guard import classify_code_chunk_security
+from knowledge_fabric.chunking.case_guard import (
+    classify_code_chunk_security,
+    is_chunk_quarantine_exempt,
+)
 from knowledge_fabric.retrieval.models import RetrievalHit
 
 
@@ -204,6 +207,8 @@ class CaseGuardReranker:
     safeguard_boost: float = 1.35
     insecure_penalty: float = 0.15
     quarantine_insecure: bool = True
+    award_safeguard_boost: bool = True
+    quarantine_tests: bool | None = None
 
     def rerank(self, query_text: str, hits: list[Any], top_n: int) -> list[Any]:
         del query_text
@@ -214,6 +219,7 @@ class CaseGuardReranker:
         for idx, item in enumerate(hits):
             inner = getattr(item, "hit", item)
             meta = dict(getattr(inner, "metadata", {}) or {})
+            uri = str(getattr(inner, "document_uri", "") or "")
             sym = str(meta.get("symbol_name") or meta.get("heading_path") or "")
 
             if "is_security_safeguard" in meta and "has_insecure_exemplar" in meta:
@@ -224,27 +230,37 @@ class CaseGuardReranker:
             else:
                 code_text = _extract_code_candidate(
                     getattr(inner, "chunk_text", ""),
-                    getattr(inner, "document_uri", ""),
+                    uri,
                 )
                 if code_text:
                     is_safe, is_insec, safe_sigs, insec_sigs = classify_code_chunk_security(
-                        code_text, symbol_name=sym
+                        code_text,
+                        symbol_name=sym,
+                        source_uri=uri,
+                        award_safeguard_boost=self.award_safeguard_boost,
                     )
                 else:
                     is_safe, is_insec, safe_sigs, insec_sigs = False, False, (), ()
 
-            if is_insec and self.quarantine_insecure:
+            is_exempt = is_chunk_quarantine_exempt(
+                uri, meta, quarantine_tests=self.quarantine_tests
+            )
+            if is_insec and self.quarantine_insecure and not is_exempt:
                 continue
 
             base_score = float(getattr(item, "fused_score", getattr(inner, "score", 0.0)))
             adjusted = base_score
-            if is_safe:
-                adjusted = round(base_score * self.safeguard_boost, 6)
+            if is_insec and is_exempt:
+                adjusted = round(base_score, 6)
             elif is_insec:
                 adjusted = round(base_score * self.insecure_penalty, 6)
+            elif is_safe and self.award_safeguard_boost:
+                adjusted = round(base_score * self.safeguard_boost, 6)
 
             meta["is_security_safeguard"] = is_safe
             meta["has_insecure_exemplar"] = is_insec
+            meta["safeguard_signals"] = list(safe_sigs)
+            meta["insecure_signals"] = list(insec_sigs)
             meta["case_guard"] = {
                 "is_security_safeguard": is_safe,
                 "has_insecure_exemplar": is_insec,

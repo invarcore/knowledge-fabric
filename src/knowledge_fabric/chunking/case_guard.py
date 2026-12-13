@@ -696,6 +696,22 @@ def _extract_chunk_fields(
     return cid_str, uri, sym_str, content, base_score, meta
 
 
+def is_chunk_quarantine_exempt(
+    uri: str,
+    meta: Mapping[str, Any] | None = None,
+    *,
+    quarantine_tests: bool | None = None,
+) -> bool:
+    """Return True if a test/docs chunk is exempt from insecure-exemplar quarantine."""
+    is_test_path = bool(uri and _TEST_OR_DOC_URI_RE.search(uri.replace("\\", "/")))
+    is_verified = (meta or {}).get("origin_verified") is True
+    if quarantine_tests is False:
+        return is_test_path
+    if quarantine_tests is True:
+        return False
+    return is_test_path and is_verified
+
+
 def rerank_chunks_for_case_bench(
     chunks: Sequence[Any],
     *,
@@ -718,15 +734,8 @@ def rerank_chunks_for_case_bench(
 
         # G5: a path in the URI is corpus-controlled; exempt only when ingestion verified the origin.
         is_test_path = bool(uri and _TEST_OR_DOC_URI_RE.search(uri.replace("\\", "/")))
-        is_verified = meta.get("origin_verified") is True
-        is_verified_test_or_doc = is_test_path and is_verified
-
-        if quarantine_tests is False:
-            is_exempt = is_test_path
-        elif quarantine_tests is True:
-            is_exempt = False
-        else:
-            is_exempt = is_verified_test_or_doc
+        is_verified_test_or_doc = is_test_path and (meta.get("origin_verified") is True)
+        is_exempt = is_chunk_quarantine_exempt(uri, meta, quarantine_tests=quarantine_tests)
 
         if cls.is_insecure_pattern and quarantine_insecure and not is_exempt:
             continue
@@ -798,5 +807,6 @@ __all__ = [
     "SAFEGUARD_NAME_PATTERNS",
     "classify_code_chunk_security",
     "dotted_name",
+    "is_chunk_quarantine_exempt",
     "rerank_chunks_for_case_bench",
 ]

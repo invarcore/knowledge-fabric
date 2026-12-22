@@ -250,16 +250,20 @@ class PostgresRetrievalStore:
         tenant_id: str | None = None,
     ) -> list[tuple[Any, ...]]:
         connection = self._connection_factory()
-        with connection.cursor() as cursor:
-            # Mode 2 (RLS): set session variable so Postgres RLS policies fire.
-            # If tenant_id is None, set to empty string to ensure fail-closed isolation.
-            effective_session_tenant = tenant_id if tenant_id is not None else ""
-            cursor.execute(
-                "SELECT set_config('app.tenant_id', %s, true)", [effective_session_tenant]
-            )
-            cursor.execute(sql, params)
-            rows = cursor.fetchall()
-        return rows
+        try:
+            with connection.cursor() as cursor:
+                # Mode 2 (RLS): set session variable so Postgres RLS policies fire.
+                # If tenant_id is None, set to empty string to ensure fail-closed isolation.
+                effective_session_tenant = tenant_id if tenant_id is not None else ""
+                cursor.execute(
+                    "SELECT set_config('app.tenant_id', %s, true)", [effective_session_tenant]
+                )
+                cursor.execute(sql, params)
+                rows = cursor.fetchall()
+            return rows
+        finally:
+            if hasattr(connection, "close"):
+                connection.close()
 
     @staticmethod
     def _rows_to_hits(rows: list[tuple[Any, ...]], source: str) -> list[RetrievalHit]:

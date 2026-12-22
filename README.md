@@ -230,7 +230,7 @@ Knowledge Fabric's `RLSSafeConnectionPool` eliminates both issues:
 - **Checked-Out Connection Tracking**: Actively monitors in-flight sockets and safely handles client-closed connections.
 
 ```python
-from knowledge_fabric.database.connection_pool import RLSSafeConnectionPool
+from knowledge_fabric.db.connection_pool import RLSSafeConnectionPool
 
 # Initialize pool with max active socket limits
 pool = RLSSafeConnectionPool(

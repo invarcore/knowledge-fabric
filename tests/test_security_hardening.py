@@ -179,8 +179,9 @@ def test_ui_policy_test_endpoint_denies_smuggled_action() -> None:
     assert "failed syntax validation" in res["reason"]
 
 
-def test_ui_post_approval_generates_hmac_signature() -> None:
+def test_ui_post_approval_generates_hmac_signature(monkeypatch) -> None:
     """Posting an approval decision in the UI server must generate a valid HMAC signature."""
+    monkeypatch.setenv("FABRIC_SIGNING_KEY", "test-signing-key-for-security-hardening")
     handler = _make_handler(
         "POST",
         "/api/approvals/appr_test_01/decision",

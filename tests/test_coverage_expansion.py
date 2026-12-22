@@ -489,7 +489,8 @@ def test_mcp_server_helpers_and_tool_registration():
 # 5. Admin UI HTTP Server Routes & Handlers
 # ============================================================================
 
-def test_ui_server_static_dir_and_routes():
+def test_ui_server_static_dir_and_routes(monkeypatch):
+    monkeypatch.setenv("FABRIC_SIGNING_KEY", "test-signing-key-for-ui-routes")
     static_dir = _resolve_static_dir()
     assert static_dir.exists()
 

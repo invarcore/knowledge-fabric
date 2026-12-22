@@ -61,7 +61,8 @@ def test_api_approvals_endpoint() -> None:
     assert response_body[0]["tenant_id"] == "security-ops"
 
 
-def test_api_post_approval_decision() -> None:
+def test_api_post_approval_decision(monkeypatch) -> None:
+    monkeypatch.setenv("FABRIC_SIGNING_KEY", "test-signing-key-for-ui-unit-test")
     handler = _make_handler(
         "POST",
         "/api/approvals/appr_sec_7a2f/decision",

@@ -88,6 +88,10 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
 
     def _read_body_json(self) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", 0))
+        if length < 0:
+            raise ValueError("Content-Length must be non-negative")
+        if length > 1_048_576:
+            raise ValueError("Request body exceeds 1 MiB limit")
         if length == 0:
             return {}
         raw = self.rfile.read(length).decode("utf-8")
@@ -131,8 +135,16 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
         comment = str(body.get("comment", ""))
         reviewer = str(body.get("reviewer", "admin@corp.com"))
 
+        secret_key = os.environ.get("FABRIC_SIGNING_KEY")
+        if not secret_key or not secret_key.strip():
+            self._send_json(
+                {
+                    "error": "FABRIC_SIGNING_KEY is not configured; refusing to sign approval with a hardcoded key."
+                },
+                status=HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+            return
         timestamp = datetime.now(UTC).isoformat()
-        secret_key = os.environ.get("FABRIC_SIGNING_KEY", "fabric-insecure-dev-hmac-key-change-in-production")
         canonical = f"{approval_id}|plan_sec_demo|step_01|{decision.strip().lower()}|{reviewer}|{timestamp}"
         signature = hmac.new(secret_key.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
 

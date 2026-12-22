@@ -37,8 +37,7 @@ def reciprocal_rank_fusion(
 
     return sorted(
         combined.values(),
-        key=lambda item: (item.fused_score, item.hit.score),
-        reverse=True,
+        key=lambda item: (-item.fused_score, -item.hit.score, item.hit.chunk_id),
     )
 
 

@@ -161,6 +161,36 @@ class DocumentChunkingService:
         chunk_index = 0
         heading_stack: list[tuple[int, str]] = []
 
+        # Preserve any preamble text appearing before the first Markdown heading
+        if matches[0].start() > 0:
+            preamble = text[: matches[0].start()].strip()
+            if preamble:
+                for p_split in self._split_with_overlap(preamble):
+                    offset_start = text.find(p_split, 0)
+                    offset_end = (
+                        offset_start + len(p_split) if offset_start >= 0 else len(p_split)
+                    )
+                    chunks.append(
+                        Chunk(
+                            document_uri=document.source_uri,
+                            chunk_index=chunk_index,
+                            chunk_text=p_split,
+                            heading_path="",
+                            heading_level=0,
+                            start_offset=max(0, offset_start),
+                            end_offset=offset_end,
+                            metadata={
+                                "heading": "",
+                                "heading_level": 0,
+                                "heading_path": "",
+                                "preamble": True,
+                                "start_offset": max(0, offset_start),
+                                "end_offset": offset_end,
+                            },
+                        )
+                    )
+                    chunk_index += 1
+
         for pos, match in enumerate(matches):
             level = len(match.group(1))
             heading_title = match.group(2).strip()
@@ -318,13 +348,16 @@ class DocumentChunkingService:
         chunk_index = 0
         page_num = 1
 
-        for part in pages:
-            if not part:
-                continue
-            if part.isdigit():
-                page_num = int(part)
+        # _PAGE_MARKER_PATTERN has 1 optional capture group, so re.split yields
+        # [body_0, marker_num_1_or_None, body_1, marker_num_2_or_None, ...].
+        for idx, part in enumerate(pages):
+            if idx % 2 == 1:
+                if part and part.isdigit():
+                    page_num = int(part)
                 continue
 
+            if not part:
+                continue
             page_text = part.strip()
             if not page_text:
                 continue
@@ -410,7 +443,11 @@ class DocumentChunkingService:
         if not defs:
             return []
 
-        lines = source.splitlines(keepends=True)
+        # Python's ast.lineno only splits on \r\n, \r, and \n (unlike str.splitlines
+        # which also splits on \x0c, \x0b, \u2028, \u2029, \x85).
+        lines = re.findall(r"[^\r\n]*(?:\r\n|\r|\n|$)", source)
+        if lines and lines[-1] == "":
+            lines.pop()
         line_offsets: list[int] = [0]
         for ln in lines:
             line_offsets.append(line_offsets[-1] + len(ln))

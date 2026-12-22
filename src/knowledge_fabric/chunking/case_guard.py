@@ -182,7 +182,7 @@ NON_PYTHON_INSECURE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         "non_py:sql_concat_injection",
     ),
     (
-        re.compile(r"\.extractall\s*\((?!.*filter\s*=)[^)]*\)"),
+        re.compile(r"\.extractall\s*\((?![^)]*\bfilter\s*=\s*['\"]?(?:data|tar)['\"]?)[^)]*\)"),
         "archive:unsafe_extractall",
     ),
 )
@@ -418,8 +418,21 @@ def _is_dynamic_sql_expr(node: ast.AST, tainted_vars: frozenset[str]) -> tuple[b
     return False, None
 
 
+def _iter_own_nodes(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.AST]:
+    """Yield AST nodes belonging directly to fn_node, excluding nested defs/classes."""
+    nodes: list[ast.AST] = []
+    stack: list[ast.AST] = list(fn_node.body)
+    while stack:
+        curr = stack.pop()
+        if isinstance(curr, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        nodes.append(curr)
+        stack.extend(ast.iter_child_nodes(curr))
+    return nodes
+
+
 def _has_check_evidence(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    for child in ast.walk(fn_node):
+    for child in _iter_own_nodes(fn_node):
         if isinstance(child, (ast.Raise, ast.Assert)):
             return True
         if isinstance(child, ast.Call):
@@ -562,7 +575,12 @@ class _CaseGuardASTVisitor(ast.NodeVisitor):
                 cands = list(node.args[1:2]) + [k.value for k in node.keywords if k.arg == "Loader"]
                 for c in cands:
                     c_name = _dotted_name_with_alias(c, self.alias_map) or dotted_name(c)
-                    if "Safe" in c_name:
+                    if c_name.split(".")[-1] in {
+                        "SafeLoader",
+                        "CSafeLoader",
+                        "BaseLoader",
+                        "CBaseLoader",
+                    }:
                         safe = True
                 if not safe:
                     self.insecure_signals.add(f"yaml:unverified_{leaf}")
@@ -679,14 +697,22 @@ def classify_code_chunk_security(
             ):
                 safeguards.add(f"symbol:{symbol_name}")
     else:
-        # Unparseable: scan polyglot AND Python patterns; Python fragments NEVER earn safeguard boost.
+        # Unparseable: scan polyglot AND Python patterns (stripping comments + multiline pass).
+        active_lines: list[str] = []
         for raw_line in dedented.splitlines():
             stripped = raw_line.strip()
             if not stripped or stripped.startswith(("#", "//")):
                 continue
+            # Strip trailing `#` comment outside quotes for extractall/kwarg checks
+            no_comment = re.sub(r"\s+#[^'\"]*$", "", stripped)
+            active_lines.append(no_comment)
             for pat, label in NON_PYTHON_INSECURE_PATTERNS:
-                if pat.search(stripped):
+                if pat.search(no_comment):
                     insecure.add(label)
+        joined_active = "\n".join(active_lines)
+        for pat, label in NON_PYTHON_INSECURE_PATTERNS:
+            if pat.search(joined_active):
+                insecure.add(label)
         uri_lower = (source_uri or "").lower()
         if (not insecure) and uri_lower.endswith(_POLYGLOT_SAFEGUARD_EXTS):
             for construct_re, check_re, label in _POLYGLOT_SAFEGUARD_PATTERNS:
@@ -712,13 +738,19 @@ def classify_code_chunk_security(
 
 
 def _has_check_evidence_in_tree(tree: ast.AST) -> bool:
-    for child in ast.walk(tree):
-        if isinstance(child, (ast.Raise, ast.Assert)):
+    """Return True if module/top-level statements or non-nested statements contain check evidence."""
+    stack: list[ast.AST] = list(getattr(tree, "body", ()))
+    while stack:
+        curr = stack.pop()
+        if isinstance(curr, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(curr, (ast.Raise, ast.Assert)):
             return True
-        if isinstance(child, ast.Call):
-            leaf = dotted_name(child.func).split(".")[-1]
+        if isinstance(curr, ast.Call):
+            leaf = dotted_name(curr.func).split(".")[-1]
             if leaf in VERIFYING_CALL_LEAVES:
                 return True
+        stack.extend(ast.iter_child_nodes(curr))
     return False
 
 
@@ -878,13 +910,18 @@ def rerank_chunks_for_case_bench(
                 if insecure_penalty is not None
                 else cls.recommended_weight_multiplier
             )
-            adjusted = round(base_score * pen, 6)
-        elif cls.is_security_safeguard and award_safeguard_boost and boost_allowed:
+            adjusted = round(
+                base_score * pen if base_score >= 0.0 else base_score * (2.0 - pen), 6
+            )
+        elif cls.is_security_safeguard and award_safeguard_boost and boost_allowed and base_score > 0.0:
             adjusted = round(base_score * safeguard_boost, 6)
         elif cls.is_security_safeguard:
             adjusted = round(base_score, 6)
         else:
-            adjusted = round(base_score * cls.recommended_weight_multiplier, 6)
+            adjusted = round(
+                base_score * cls.recommended_weight_multiplier if base_score >= 0.0 else base_score,
+                6,
+            )
 
         entry_dict["source_index"] = index  # P1: lets callers map back WITHOUT relying on chunk_id
         entry_dict["case_guard"] = cls

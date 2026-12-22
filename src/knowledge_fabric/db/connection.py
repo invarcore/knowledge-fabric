@@ -75,9 +75,12 @@ def create_postgres_connection_factory(
                         )
             except PermissionError:
                 raise
-            except Exception:
-                # If SHOW is_superuser is unsupported or fails for an unexpected non-permission reason, do not block
-                pass
+            except Exception as exc:
+                conn.close()
+                raise PermissionError(
+                    f"Failed to verify PostgreSQL non-superuser role via 'SHOW is_superuser': {exc}. "
+                    "Set KNOWLEDGE_ENFORCE_NON_SUPERUSER=false to override for migrations/admin tooling."
+                ) from exc
 
         return conn
 

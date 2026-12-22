@@ -243,8 +243,8 @@ def test_case_guard_knowledge_fabric_ast_chunking_and_reranker_wiring(tmp_path: 
     assert ranked_from_chunks[0].symbol_name == "verify_hmac_signature"
 
     # CaseGuardReranker integrates cleanly with HybridHit and RetrievalHit
-    reranker = build_reranker("case_guard")
-    assert isinstance(reranker, CaseGuardReranker)
+    reranker = CaseGuardReranker(award_safeguard_boost=True, boost_min_score_ratio=None)
+    assert isinstance(build_reranker("case_guard"), CaseGuardReranker)
 
     hit_safe = RetrievalHit(
         chunk_id=1,
@@ -285,7 +285,7 @@ def test_case_guard_knowledge_fabric_ast_chunking_and_reranker_wiring(tmp_path: 
     assert out[0].hit.metadata["case_guard"]["is_security_safeguard"] is True
 
     # Penalty mode on raw RetrievalHit list
-    penalizer = CaseGuardReranker(quarantine_insecure=False)
+    penalizer = CaseGuardReranker(quarantine_insecure=False, award_safeguard_boost=True, boost_min_score_ratio=None)
     raw_out = penalizer.rerank("shell helper", [hit_insec, hit_safe], top_n=2)
     assert [h.chunk_id for h in raw_out] == [1, 2]
     assert raw_out[1].score == round(0.95 * 0.25, 6)

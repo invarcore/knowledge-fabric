@@ -85,15 +85,21 @@ class DocumentChunkingService:
         config: ChunkingConfig | None = None,
     ) -> None:
         if config is not None:
-            self._config = config
+            resolved_max = config.max_chars
+            resolved_overlap = config.overlap_chars
         else:
-            if max_chars <= 0:
-                raise ValueError("max_chars must be greater than 0")
-            if overlap_chars < 0:
-                raise ValueError("overlap_chars must be >= 0")
-            if overlap_chars >= max_chars:
-                raise ValueError("overlap_chars must be smaller than max_chars")
-            self._config = ChunkingConfig(max_chars=max_chars, overlap_chars=overlap_chars)
+            resolved_max = max_chars
+            resolved_overlap = overlap_chars
+        if resolved_max <= 0:
+            raise ValueError("max_chars must be greater than 0")
+        if resolved_overlap < 0:
+            raise ValueError("overlap_chars must be >= 0")
+        if resolved_overlap >= resolved_max:
+            raise ValueError("overlap_chars must be smaller than max_chars")
+        self._config = config if config is not None else ChunkingConfig(
+            max_chars=resolved_max,
+            overlap_chars=resolved_overlap,
+        )
 
     @property
     def max_chars(self) -> int:

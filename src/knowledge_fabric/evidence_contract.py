@@ -24,6 +24,11 @@ class EvidenceContractError(ValueError):
     """Raised when evidence contract verification fails closed due to tampering or policy violation."""
 
 
+def _utf16_sort_key(key: str) -> bytes:
+    """RFC 8785 §3.2.3 property sorting order: UTF-16 code units."""
+    return key.encode("utf-16-be")
+
+
 def _normalize_jcs(obj: Any) -> Any:
     """Normalize strings (NFC), numbers, mappings, and sequences per RFC 8785 JCS rules."""
     if isinstance(obj, str):
@@ -36,11 +41,19 @@ def _normalize_jcs(obj: Any) -> Any:
                 raise EvidenceContractError("RFC 8785 JSON canonicalization forbids NaN and Infinity.")
             if obj == 0.0:
                 return 0
-            if obj.is_integer():
+            if obj.is_integer() and abs(obj) < 1e21:
                 return int(obj)
         return obj
     if isinstance(obj, Mapping):
-        return {unicodedata.normalize("NFC", str(k)): _normalize_jcs(v) for k, v in obj.items()}
+        normalized_map: dict[str, Any] = {}
+        for k, v in obj.items():
+            norm_k = unicodedata.normalize("NFC", str(k))
+            if norm_k in normalized_map:
+                raise EvidenceContractError(
+                    f"RFC 8785 key collision after string/NFC normalization on key '{norm_k}'."
+                )
+            normalized_map[norm_k] = _normalize_jcs(v)
+        return {k: normalized_map[k] for k in sorted(normalized_map, key=_utf16_sort_key)}
     if isinstance(obj, (list, tuple)):
         return [_normalize_jcs(x) for x in obj]
     return obj
@@ -51,9 +64,10 @@ def canonical_json_bytes(payload: Any) -> bytes:
     normalized = _normalize_jcs(payload)
     return json.dumps(
         normalized,
-        sort_keys=True,
+        sort_keys=False,
         separators=(",", ":"),
         ensure_ascii=False,
+        allow_nan=False,
     ).encode("utf-8")
 
 
@@ -107,8 +121,14 @@ def compute_canonical_contract_bytes(
     tenant_id: str | None = None,
 ) -> bytes:
     """Emit deterministic RFC 8785 canonical bytes for evidence contract signing and verification."""
-    # Pattern 1: Raw chunks structure (provenance.py / INT-01 style)
-    if "chunks" in payload:
+    # Pattern 1: Raw chunks structure (provenance.py / INT-01 style).
+    # Note: EvidencePackage.to_dict(compact=False) emits both `items` and `chunks`
+    # alongside envelope fields (`retrieval_id` + `provenance_digest`); route those
+    # envelopes to Pattern 2 so all envelope fields remain covered by the HMAC.
+    is_package_envelope = "provenance_digest" in payload and (
+        "retrieval_id" in payload or "timestamp_utc" in payload or "generated_at" in payload
+    )
+    if "chunks" in payload and not is_package_envelope:
         raw_chunks = payload.get("chunks", [])
         tid = tenant_id or payload.get("tenant_id", "")
         if not tid or not str(tid).strip():
@@ -193,6 +213,10 @@ def verify_evidence_contract_rfc8785(
                 parsed_dt = parsed_dt.replace(tzinfo=timezone.utc)
             now = datetime.now(timezone.utc)
             age = (now - parsed_dt).total_seconds()
+            if age < 0:
+                raise EvidenceContractError(
+                    f"Evidence payload timestamp is in the future ({-age:.1f}s ahead of verification clock)."
+                )
             if age > max_age_seconds:
                 raise EvidenceContractError(
                     f"Evidence payload expired: age {age:.1f}s exceeds limit of {max_age_seconds:.1f}s."
@@ -200,20 +224,36 @@ def verify_evidence_contract_rfc8785(
         except (ValueError, TypeError) as err:
             raise EvidenceContractError(f"Malformed evidence timestamp '{ts_str}': {err}") from err
 
-    # Chunk-level provenance integrity validation
+    # Chunk-level provenance integrity validation (fail closed on missing hashes)
+    is_package_envelope = "provenance_digest" in payload and (
+        "retrieval_id" in payload or "timestamp_utc" in payload or "generated_at" in payload
+    )
     items = payload.get("items") or payload.get("chunks")
     if items and isinstance(items, Sequence):
+        computed_hashes: list[str] = []
         for item in items:
             snippet = _get_item_field(item, "snippet", "content")
             uri = _get_item_field(item, "document_uri", "source_uri")
             reported_hash = _get_item_field(item, "provenance_hash", "content_hash")
-            if snippet is not None and uri is not None and reported_hash is not None:
+            cid = _get_item_field(item, "chunk_id") or "unknown"
+            if reported_hash is None or not str(reported_hash).strip():
+                raise EvidenceContractError(
+                    f"Missing required provenance_hash/content_hash on chunk {cid}."
+                )
+            if snippet is not None and uri is not None:
                 expected_hash = compute_chunk_hash(str(uri), str(snippet))
                 if not hmac.compare_digest(str(reported_hash).lower(), expected_hash.lower()):
-                    cid = _get_item_field(item, "chunk_id") or "unknown"
                     raise EvidenceContractError(
                         f"Provenance hash mismatch on chunk {cid}: expected {expected_hash[:12]}, got {reported_hash[:12]}."
                     )
+            computed_hashes.append(str(reported_hash))
+        if is_package_envelope and payload.get("provenance_digest") is not None:
+            expected_digest = compute_package_digest(computed_hashes)
+            reported_digest = str(payload.get("provenance_digest", ""))
+            if not hmac.compare_digest(reported_digest.lower(), expected_digest.lower()):
+                raise EvidenceContractError(
+                    f"Provenance digest mismatch: expected {expected_digest[:12]}, got {reported_digest[:12]}."
+                )
 
     expected_sig = sign_evidence_contract_rfc8785(
         payload=payload,

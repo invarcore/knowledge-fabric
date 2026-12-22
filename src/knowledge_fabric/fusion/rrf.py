@@ -28,6 +28,8 @@ def reciprocal_rank_fusion(
     vector_weight: float = 1.0,
 ) -> list[HybridHit]:
     """Fuse lexical and vector results by chunk id."""
+    if k < 0:
+        raise ValueError("RRF constant k must be >= 0")
     combined: dict[int, HybridHit] = {}
 
     _accumulate(combined, lexical_hits, "lexical", k, lexical_weight)
@@ -47,7 +49,11 @@ def _accumulate(
     k: int,
     weight: float,
 ) -> None:
+    seen_in_leg: set[int] = set()
     for rank, hit in enumerate(hits, start=1):
+        if hit.chunk_id in seen_in_leg:
+            continue
+        seen_in_leg.add(hit.chunk_id)
         increment = weight * (1.0 / (k + rank))
         if hit.chunk_id not in target:
             target[hit.chunk_id] = HybridHit(hit=hit, fused_score=0.0, sources=[])

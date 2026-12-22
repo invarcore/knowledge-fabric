@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import json
 import os
+import unicodedata
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -19,10 +20,10 @@ from knowledge_fabric.fusion.rrf import HybridHit
 def compute_chunk_hash(document_uri: str, snippet: str) -> str:
     """Compute deterministic SHA-256 provenance hash using RFC 8785 canonical JSON serialization.
 
-    Formula: SHA-256(json.dumps([document_uri, snippet], separators=(',', ':'), ensure_ascii=False))
+    Formula: SHA-256(json.dumps([NFC(document_uri), NFC(snippet)], separators=(',', ':'), ensure_ascii=False))
     """
     canonical_payload = json.dumps(
-        [document_uri, snippet],
+        [unicodedata.normalize("NFC", document_uri), unicodedata.normalize("NFC", snippet)],
         separators=(",", ":"),
         ensure_ascii=False,
     ).encode("utf-8")
@@ -41,7 +42,7 @@ def compute_package_digest(items: list[EvidenceItem]) -> str:
 
     parts: list[bytes] = []
     for item in items:
-        h_bytes = item.provenance_hash.encode("utf-8")
+        h_bytes = unicodedata.normalize("NFC", item.provenance_hash).encode("utf-8")
         parts.append(struct.pack(">I", len(h_bytes)))
         parts.append(h_bytes)
     return hashlib.sha256(b"".join(parts)).hexdigest()
@@ -147,6 +148,7 @@ class EvidencePackage:
                 ],
                 "retrieval_summary": self.retrieval_summary,
                 "provenance_digest": self.provenance_digest,
+                "query_fingerprint": self.query_fingerprint,
                 "package_signature": self.package_signature,
             }
         return {

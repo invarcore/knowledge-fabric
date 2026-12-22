@@ -207,9 +207,9 @@ class CaseGuardReranker:
     safeguard_boost: float = 1.35
     insecure_penalty: float = 0.25
     quarantine_insecure: bool = True
-    award_safeguard_boost: bool = True
+    award_safeguard_boost: bool = False
     quarantine_tests: bool | None = None
-    boost_min_score_ratio: float | None = None
+    boost_min_score_ratio: float | None = 0.96
 
     def rerank(self, query_text: str, hits: list[Any], top_n: int) -> list[Any]:
         del query_text
@@ -236,29 +236,19 @@ class CaseGuardReranker:
             uri = str(getattr(inner, "document_uri", "") or "")
             sym = str(meta.get("symbol_name") or meta.get("heading_path") or "")
 
-            if "is_security_safeguard" in meta and "has_insecure_exemplar" in meta:
-                is_insec = bool(meta["has_insecure_exemplar"])
-                is_safe = (
-                    bool(meta["is_security_safeguard"])
-                    and (not is_insec)
-                    and self.award_safeguard_boost
+            code_text = _extract_code_candidate(
+                getattr(inner, "chunk_text", ""),
+                uri,
+            )
+            if code_text:
+                is_safe, is_insec, safe_sigs, insec_sigs = classify_code_chunk_security(
+                    code_text,
+                    symbol_name=sym,
+                    source_uri=uri,
+                    award_safeguard_boost=self.award_safeguard_boost,
                 )
-                safe_sigs = tuple(meta.get("safeguard_signals", ()))
-                insec_sigs = tuple(meta.get("insecure_signals", ()))
             else:
-                code_text = _extract_code_candidate(
-                    getattr(inner, "chunk_text", ""),
-                    uri,
-                )
-                if code_text:
-                    is_safe, is_insec, safe_sigs, insec_sigs = classify_code_chunk_security(
-                        code_text,
-                        symbol_name=sym,
-                        source_uri=uri,
-                        award_safeguard_boost=self.award_safeguard_boost,
-                    )
-                else:
-                    is_safe, is_insec, safe_sigs, insec_sigs = False, False, (), ()
+                is_safe, is_insec, safe_sigs, insec_sigs = False, False, (), ()
 
             is_exempt = is_chunk_quarantine_exempt(
                 uri, meta, quarantine_tests=self.quarantine_tests

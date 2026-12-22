@@ -131,7 +131,7 @@ def create_mcp_server(tools: KnowledgeFabricMCPTools, default_tenant: str | None
         extra_kwargs: dict[str, Any] = {}
         if enable_case_guard or quarantine_insecure or award_safeguard_boost:
             extra_kwargs = {
-                "enable_case_guard": enable_case_guard,
+                "enable_case_guard": enable_case_guard or quarantine_insecure,
                 "quarantine_insecure": quarantine_insecure,
                 "award_safeguard_boost": award_safeguard_boost,
             }

@@ -548,10 +548,22 @@ class InMemoryEvaluationStore:
             for score, doc in hits[:top_k]
         ]
 
-    def get_document(self, **kwargs: object) -> dict[str, Any] | None:
+    def get_document(
+        self,
+        *,
+        document_id: int | None = None,
+        source_uri: str | None = None,
+        tenant_id: str | None = None,
+    ) -> dict[str, Any] | None:
         return None
 
-    def delete_document(self, **kwargs: object) -> bool:
+    def delete_document(
+        self,
+        *,
+        document_id: int | None = None,
+        source_uri: str | None = None,
+        tenant_id: str | None = None,
+    ) -> bool:
         return True
 
     def purge_tenant(self, tenant_id: str) -> dict[str, Any]:
@@ -603,7 +615,7 @@ def create_seed_pipeline(corpus_path: str | Path | None = None) -> Any:
     corpus = metadata.get("corpus", [])
     store = InMemoryEvaluationStore(corpus)
     return RetrievalPipeline(
-        retrieval_store=store,  # type: ignore[arg-type]
+        retrieval_store=store,
         embedding_provider=MockEmbeddingProvider(_dimension=8),
     )
 

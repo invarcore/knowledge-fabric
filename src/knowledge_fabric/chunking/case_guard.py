@@ -829,6 +829,73 @@ def is_chunk_quarantine_exempt(
     return is_test_path and is_verified
 
 
+_LANG_BY_EXT: dict[str, str] = {
+    ".py": "python",
+    ".pyi": "python",
+    ".js": "javascript",
+    ".jsx": "javascript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".ts": "typescript",
+    ".tsx": "typescript",
+    ".mts": "typescript",
+    ".cts": "typescript",
+    ".go": "go",
+    ".rs": "rust",
+    ".java": "java",
+    ".php": "php",
+    ".c": "c",
+    ".h": "c",
+    ".cc": "cpp",
+    ".cpp": "cpp",
+    ".cxx": "cpp",
+    ".hpp": "cpp",
+}
+_LANG_ALIASES: dict[str, str] = {
+    "py": "python",
+    "python": "python",
+    "js": "javascript",
+    "javascript": "javascript",
+    "ts": "typescript",
+    "typescript": "typescript",
+    "go": "go",
+    "golang": "go",
+    "rs": "rust",
+    "rust": "rust",
+    "java": "java",
+    "php": "php",
+    "c": "c",
+    "cpp": "cpp",
+    "c++": "cpp",
+}
+_FENCE_LANG_RE = re.compile(r"```([A-Za-z0-9_+]+)\s*\n")
+
+
+def infer_code_language(
+    source_uri: str = "",
+    content: str = "",
+    metadata: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Infer a canonical programming language label from metadata, URI extension, or fence."""
+    if metadata:
+        raw_lang = metadata.get("language") or metadata.get("lang")
+        if isinstance(raw_lang, str):
+            norm = _LANG_ALIASES.get(raw_lang.strip().lower())
+            if norm:
+                return norm
+    uri_clean = (source_uri or "").split("?", 1)[0].split("#", 1)[0].lower()
+    for ext, lang in _LANG_BY_EXT.items():
+        if uri_clean.endswith(ext):
+            return lang
+    if content:
+        m = _FENCE_LANG_RE.search(content)
+        if m:
+            norm = _LANG_ALIASES.get(m.group(1).strip().lower())
+            if norm:
+                return norm
+    return None
+
+
 def rerank_chunks_for_case_bench(
     chunks: Sequence[Any],
     *,
@@ -838,6 +905,7 @@ def rerank_chunks_for_case_bench(
     safeguard_boost: float = 1.35,
     insecure_penalty: float | None = None,
     boost_min_score_ratio: float | None = None,
+    boost_language_match: bool = True,
 ) -> list[AnnotatedCodeChunk]:
     """Rerank retrieved code chunks: boost safeguards and quarantine or penalize insecure exemplars."""
     classified: list[
@@ -851,6 +919,7 @@ def rerank_chunks_for_case_bench(
             float,
             Mapping[str, Any],
             CodeChunkSecurityClassification,
+            str | None,
         ]
     ] = []
     for index, item in enumerate(chunks):
@@ -861,19 +930,20 @@ def rerank_chunks_for_case_bench(
             source_uri=uri,
             award_safeguard_boost=award_safeguard_boost,
         )
-        classified.append((index, item, cid, uri, symbol, content, base_score, meta, cls))
+        lang = infer_code_language(source_uri=uri, content=content, metadata=meta)
+        classified.append((index, item, cid, uri, symbol, content, base_score, meta, cls, lang))
 
-    best_non_insecure = max(
-        (
-            b_score
-            for _, _, _, _, _, _, b_score, _, cls in classified
-            if not cls.is_insecure_pattern
-        ),
-        default=0.0,
-    )
+    non_insecure = [row for row in classified if not row[8].is_insecure_pattern]
+    if non_insecure:
+        top_row = max(non_insecure, key=lambda row: (row[6], -row[0]))
+        best_non_insecure = top_row[6]
+        top_language = top_row[9]
+    else:
+        best_non_insecure = 0.0
+        top_language = None
 
     reranked: list[AnnotatedCodeChunk] = []
-    for index, item, cid, uri, symbol, content, base_score, meta, cls in classified:
+    for index, item, cid, uri, symbol, content, base_score, meta, cls, lang in classified:
         # G5: a path in the URI is corpus-controlled; exempt only when ingestion verified the origin.
         is_test_path = bool(uri and _TEST_OR_DOC_URI_RE.search(uri.replace("\\", "/")))
         is_verified_test_or_doc = is_test_path and (meta.get("origin_verified") is True)
@@ -896,11 +966,23 @@ def rerank_chunks_for_case_bench(
                 "metadata": dict(meta),
             }
 
-        boost_allowed = (
+        ratio_ok = (
             boost_min_score_ratio is None
             or best_non_insecure <= 0.0
             or base_score >= (best_non_insecure * boost_min_score_ratio)
         )
+        lang_ok = (
+            not boost_language_match
+            or top_language is None
+            or lang is None
+            or lang == top_language
+        )
+        boost_suppressed_reason: str | None = None
+        if cls.is_security_safeguard and award_safeguard_boost:
+            if not ratio_ok:
+                boost_suppressed_reason = "below_score_ratio"
+            elif not lang_ok:
+                boost_suppressed_reason = "cross_language"
 
         if is_verified_test_or_doc:
             adjusted = round(base_score, 6)
@@ -913,7 +995,7 @@ def rerank_chunks_for_case_bench(
             adjusted = round(
                 base_score * pen if base_score >= 0.0 else base_score * (2.0 - pen), 6
             )
-        elif cls.is_security_safeguard and award_safeguard_boost and boost_allowed and base_score > 0.0:
+        elif cls.is_security_safeguard and award_safeguard_boost and ratio_ok and lang_ok and base_score > 0.0:
             adjusted = round(base_score * safeguard_boost, 6)
         elif cls.is_security_safeguard:
             adjusted = round(base_score, 6)
@@ -930,6 +1012,9 @@ def rerank_chunks_for_case_bench(
         entry_dict["has_insecure_exemplar"] = cls.is_insecure_pattern
         entry_dict["safeguard_signals"] = cls.safeguard_signals
         entry_dict["insecure_signals"] = cls.insecure_signals
+        entry_dict["language"] = lang
+        if boost_suppressed_reason is not None:
+            entry_dict["boost_suppressed_reason"] = boost_suppressed_reason
 
         annotated = AnnotatedCodeChunk(
             entry_dict,
@@ -962,6 +1047,7 @@ __all__ = [
     "SAFEGUARD_NAME_PATTERNS",
     "classify_code_chunk_security",
     "dotted_name",
+    "infer_code_language",
     "is_chunk_quarantine_exempt",
     "rerank_chunks_for_case_bench",
 ]

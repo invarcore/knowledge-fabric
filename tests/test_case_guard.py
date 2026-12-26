@@ -453,3 +453,90 @@ def test_c17_real_cve_polyglot_corpus_offline_eval() -> None:
     assert cg["verified_test_retained"] is True
     assert cg["unverified_test_blocked"] is True
     assert set(cg["by_language"].keys()) == {"go", "python", "typescript"}
+
+
+def test_cross_language_safeguard_boost_suppressed_by_default() -> None:
+    from knowledge_fabric.chunking.case_guard import infer_code_language
+
+    assert infer_code_language(source_uri="src/http/escape.ts") == "typescript"
+    assert infer_code_language(source_uri="docs/note.md", metadata={"language": "Golang"}) == "go"
+    assert infer_code_language(source_uri="docs/note.md", content="```python\nx=1\n```") == "python"
+    assert infer_code_language(source_uri="README.md", content="plain text") is None
+
+    py_safe_code = (
+        "import hmac\n"
+        "def verify_sig(sig: bytes, expected: bytes) -> bool:\n"
+        "    if not sig:\n"
+        "        return False\n"
+        "    return hmac.compare_digest(sig, expected)\n"
+    )
+    ts_match_code = "export function formatGreeting(name: string) { return name.trim(); }\n"
+
+    # Cross-language: TS is rank-1; Python safeguard at 0.98x must NOT jump ahead when enabled.
+    hits = [
+        RetrievalHit(
+            chunk_id=10, document_uri="src/ui/greeting.ts", chunk_text=ts_match_code, score=1.0
+        ),
+        RetrievalHit(
+            chunk_id=20, document_uri="src/auth/verify.py", chunk_text=py_safe_code, score=0.98
+        ),
+    ]
+    bounded = CaseGuardReranker(award_safeguard_boost=True, boost_min_score_ratio=0.95)
+    ranked_bounded = bounded.rerank("greeting format", hits, top_n=2)
+    assert [h.chunk_id for h in ranked_bounded] == [10, 20]
+    assert ranked_bounded[1].metadata["case_guard"]["boost_suppressed_reason"] == "cross_language"
+
+    # Disabling boost_language_match restores the cross-language jump.
+    unbounded = CaseGuardReranker(
+        award_safeguard_boost=True,
+        boost_min_score_ratio=0.95,
+        boost_language_match=False,
+    )
+    ranked_unbounded = unbounded.rerank("greeting format", hits, top_n=2)
+    assert [h.chunk_id for h in ranked_unbounded] == [20, 10]
+
+    # Same-language: Python safeguard at 0.98x DOES boost ahead of Python rank-1 non-safeguard.
+    py_plain = "def format_user(name: str) -> str:\n    return name.strip()\n"
+    chunks_same_lang = [
+        {
+            "chunk_id": "p1",
+            "source_uri": "src/ui/fmt.py",
+            "content": py_plain,
+            "base_rrf_score": 1.0,
+        },
+        {
+            "chunk_id": "p2",
+            "source_uri": "src/auth/verify.py",
+            "content": py_safe_code,
+            "base_rrf_score": 0.98,
+        },
+    ]
+    ranked_same = rerank_chunks_for_case_bench(
+        chunks_same_lang,
+        award_safeguard_boost=True,
+        boost_min_score_ratio=0.95,
+    )
+    assert [c["chunk_id"] for c in ranked_same] == ["p2", "p1"]
+
+    # Cross-language via rerank_chunks_for_case_bench also suppresses boost.
+    chunks_cross = [
+        {
+            "chunk_id": "t1",
+            "source_uri": "src/ui/greeting.ts",
+            "content": ts_match_code,
+            "base_rrf_score": 1.0,
+        },
+        {
+            "chunk_id": "p2",
+            "source_uri": "src/auth/verify.py",
+            "content": py_safe_code,
+            "base_rrf_score": 0.98,
+        },
+    ]
+    ranked_cross = rerank_chunks_for_case_bench(
+        chunks_cross,
+        award_safeguard_boost=True,
+        boost_min_score_ratio=0.95,
+    )
+    assert [c["chunk_id"] for c in ranked_cross] == ["t1", "p2"]
+    assert ranked_cross[1]["boost_suppressed_reason"] == "cross_language"

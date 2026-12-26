@@ -36,6 +36,7 @@ from typing import Any, Protocol
 
 from knowledge_fabric.chunking.case_guard import (
     classify_code_chunk_security,
+    infer_code_language,
     is_chunk_quarantine_exempt,
 )
 from knowledge_fabric.retrieval.models import RetrievalHit
@@ -210,6 +211,7 @@ class CaseGuardReranker:
     award_safeguard_boost: bool = False
     quarantine_tests: bool | None = None
     boost_min_score_ratio: float | None = 0.96
+    boost_language_match: bool = True
 
     def rerank(self, query_text: str, hits: list[Any], top_n: int) -> list[Any]:
         del query_text
@@ -228,6 +230,7 @@ class CaseGuardReranker:
                 tuple[Any, ...],
                 bool,
                 float,
+                str | None,
             ]
         ] = []
         for idx, item in enumerate(hits):
@@ -254,6 +257,11 @@ class CaseGuardReranker:
                 uri, meta, quarantine_tests=self.quarantine_tests
             )
             base_score = float(getattr(item, "fused_score", getattr(inner, "score", 0.0)))
+            lang = infer_code_language(
+                source_uri=uri,
+                content=getattr(inner, "chunk_text", ""),
+                metadata=meta,
+            )
             evaluated.append(
                 (
                     idx,
@@ -266,13 +274,18 @@ class CaseGuardReranker:
                     insec_sigs,
                     is_exempt,
                     base_score,
+                    lang,
                 )
             )
 
-        best_non_insecure = max(
-            (b_score for _, _, _, _, _, is_insec, _, _, _, b_score in evaluated if not is_insec),
-            default=0.0,
-        )
+        non_insecure = [row for row in evaluated if not row[5]]
+        if non_insecure:
+            top_row = max(non_insecure, key=lambda row: (row[9], -row[0]))
+            best_non_insecure = top_row[9]
+            top_language = top_row[10]
+        else:
+            best_non_insecure = 0.0
+            top_language = None
 
         scored: list[tuple[float, int, Any]] = []
         for (
@@ -286,21 +299,35 @@ class CaseGuardReranker:
             insec_sigs,
             is_exempt,
             base_score,
+            lang,
         ) in evaluated:
             if is_insec and self.quarantine_insecure and not is_exempt:
                 continue
 
-            boost_allowed = (
+            ratio_ok = (
                 self.boost_min_score_ratio is None
                 or best_non_insecure <= 0.0
                 or base_score >= (best_non_insecure * self.boost_min_score_ratio)
             )
+            lang_ok = (
+                not self.boost_language_match
+                or top_language is None
+                or lang is None
+                or lang == top_language
+            )
+            boost_suppressed_reason: str | None = None
+            if is_safe and self.award_safeguard_boost:
+                if not ratio_ok:
+                    boost_suppressed_reason = "below_score_ratio"
+                elif not lang_ok:
+                    boost_suppressed_reason = "cross_language"
+
             adjusted = base_score
             if is_insec and is_exempt:
                 adjusted = round(base_score, 6)
             elif is_insec:
                 adjusted = round(base_score * self.insecure_penalty, 6)
-            elif is_safe and self.award_safeguard_boost and boost_allowed:
+            elif is_safe and self.award_safeguard_boost and ratio_ok and lang_ok:
                 adjusted = round(base_score * self.safeguard_boost, 6)
 
             meta["is_security_safeguard"] = is_safe
@@ -313,6 +340,8 @@ class CaseGuardReranker:
                 "safeguard_signals": list(safe_sigs),
                 "insecure_signals": list(insec_sigs),
                 "adjusted_score": adjusted,
+                "language": lang,
+                "boost_suppressed_reason": boost_suppressed_reason,
             }
 
             if hasattr(item, "hit") and hasattr(item, "fused_score"):

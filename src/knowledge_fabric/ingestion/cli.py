@@ -14,8 +14,9 @@ from knowledge_fabric.config import load_settings
 from knowledge_fabric.db import KnowledgeRepository, create_postgres_connection_factory
 from knowledge_fabric.embeddings import build_embedding_provider
 from knowledge_fabric.ingestion import DocumentIngestionService, TikaClient
+from knowledge_fabric.ingestion.service import SUPPORTED_EXTENSIONS
 
-_SUPPORTED_EXTENSIONS = {".md", ".markdown", ".txt", ".html", ".htm", ".pdf", ".docx", ".pptx"}
+_SUPPORTED_EXTENSIONS = SUPPORTED_EXTENSIONS
 
 
 def main(argv: list[str] | None = None) -> int:

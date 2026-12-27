@@ -632,10 +632,10 @@ def test_qdrant_retrieval_store():
         assert hits[0].chunk_id == 42
         assert hits[0].score == 0.95
 
-    # vector search exception fallback
+    # vector search propagates errors instead of masking outages as empty results
     with patch.object(store, "_request", side_effect=RuntimeError("Qdrant connection refused")):
-        hits_err = store.vector_search([0.1, 0.2])
-        assert hits_err == []
+        with pytest.raises(RuntimeError, match="Qdrant connection refused"):
+            store.vector_search([0.1, 0.2])
 
     # lexical search scroll success
     scroll_resp = {
@@ -657,9 +657,10 @@ def test_qdrant_retrieval_store():
         assert len(lex_hits) == 1
         assert lex_hits[0].chunk_id == 99
 
-    # lexical search exception fallback
+    # lexical search propagates errors instead of masking outages as empty results
     with patch.object(store, "_request", side_effect=RuntimeError("Scroll error")):
-        assert store.lexical_search("text") == []
+        with pytest.raises(RuntimeError, match="Scroll error"):
+            store.lexical_search("text")
 
     # health check success & error
     with patch.object(store, "_request", return_value={"result": {"status": "green", "vectors_count": 1000}}):

@@ -3,27 +3,24 @@
 
 """Evidence provenance calculation and signing for Knowledge Fabric.
 
-Enforces RFC 8785 byte-length provenance and mandatory HMAC signing (INT-01/02).
+Delegates canonicalization and HMAC-SHA256 signing to the single source of truth
+in ``knowledge_fabric.evidence_contract`` (RFC 8785, INT-01/02).
 """
 
 from __future__ import annotations
 
-import hashlib
-import hmac
-import json
-import unicodedata
 from collections.abc import Mapping, Sequence
 from typing import Any, Union
 
+from knowledge_fabric.evidence_contract import (
+    EvidenceContractError,
+    compute_canonical_contract_bytes,
+    sign_evidence_contract_rfc8785,
+)
 
-class ProvenanceSigningError(ValueError):
+
+class ProvenanceSigningError(EvidenceContractError):
     """Raised when signing key or tenant context is missing during provenance emission."""
-
-
-def _length_prefixed_utf8(value: str) -> str:
-    normalized = unicodedata.normalize("NFC", value)
-    utf8_bytes = normalized.encode("utf-8")
-    return f"{len(utf8_bytes)}:{normalized}"
 
 
 def _extract_field(item: Union[Mapping[str, Any], Any], primary: str, fallback: str = "") -> str:
@@ -42,23 +39,21 @@ def compute_canonical_provenance_bytes(
     """Emit byte-identical RFC 8785 provenance payload matching intent-fabric consumer."""
     if not tenant_id or not tenant_id.strip():
         raise ProvenanceSigningError("Tenant ID is mandatory for provenance emission.")
-    norm_tenant = unicodedata.normalize("NFC", tenant_id.strip())
-    canonical_items = [
+    validated_chunks = [
         {
-            "chunk_id": _length_prefixed_utf8(_extract_field(c, "chunk_id")),
-            "content_hash": _length_prefixed_utf8(_extract_field(c, "content_hash")),
-            "source_uri": _length_prefixed_utf8(_extract_field(c, "source_uri", "document_uri")),
+            "chunk_id": _extract_field(c, "chunk_id"),
+            "content_hash": _extract_field(c, "content_hash"),
+            "source_uri": _extract_field(c, "source_uri", "document_uri"),
         }
         for c in chunks
     ]
-    payload = {
-        "chunks": canonical_items,
-        "tenant_id": _length_prefixed_utf8(norm_tenant),
-        "v": "rfc8785-v1",
-    }
-    return json.dumps(
-        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    ).encode("utf-8")
+    try:
+        return compute_canonical_contract_bytes(
+            {"tenant_id": tenant_id, "chunks": validated_chunks},
+            tenant_id=tenant_id,
+        )
+    except EvidenceContractError as exc:
+        raise ProvenanceSigningError(str(exc)) from exc
 
 
 def create_provenance_signature(
@@ -71,8 +66,19 @@ def create_provenance_signature(
         raise ProvenanceSigningError(
             "Signing key is mandatory; unkeyed digest fallback is forbidden."
         )
-    canonical_bytes = compute_canonical_provenance_bytes(tenant_id, chunks)
-    return hmac.new(
-        secret_key.encode("utf-8"), canonical_bytes, hashlib.sha256
-    ).hexdigest()
-
+    validated_chunks = [
+        {
+            "chunk_id": _extract_field(c, "chunk_id"),
+            "content_hash": _extract_field(c, "content_hash"),
+            "source_uri": _extract_field(c, "source_uri", "document_uri"),
+        }
+        for c in chunks
+    ]
+    try:
+        return sign_evidence_contract_rfc8785(
+            {"tenant_id": tenant_id, "chunks": validated_chunks},
+            secret_key=secret_key,
+            tenant_id=tenant_id,
+        )
+    except EvidenceContractError as exc:
+        raise ProvenanceSigningError(str(exc)) from exc

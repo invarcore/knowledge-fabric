@@ -1,50 +1,34 @@
 # Copyright 2026 Invarcore Organization
 # SPDX-License-Identifier: Apache-2.0
 
-"""Evidence package contracts."""
+"""Evidence package contracts (delegating RFC 8785 signing to evidence_contract)."""
 
 from __future__ import annotations
 
 import hashlib
-import hmac
-import json
 import os
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 
+from knowledge_fabric.evidence_contract import (
+    EvidenceContractError,
+    canonical_json_bytes,
+    compute_chunk_hash as _contract_chunk_hash,
+    compute_package_digest as _contract_package_digest,
+    sign_evidence_contract_rfc8785,
+)
 from knowledge_fabric.fusion.rrf import HybridHit
 
 
 def compute_chunk_hash(document_uri: str, snippet: str) -> str:
-    """Compute deterministic SHA-256 provenance hash using RFC 8785 canonical JSON serialization.
-
-    Formula: SHA-256(json.dumps([document_uri, snippet], separators=(',', ':'), ensure_ascii=False))
-    """
-    canonical_payload = json.dumps(
-        [document_uri, snippet],
-        separators=(",", ":"),
-        ensure_ascii=False,
-    ).encode("utf-8")
-    return hashlib.sha256(canonical_payload).hexdigest()
+    """Compute deterministic SHA-256 provenance hash using RFC 8785 canonical JSON."""
+    return _contract_chunk_hash(document_uri, snippet)
 
 
 def compute_package_digest(items: list[EvidenceItem]) -> str:
-    """Compute composite SHA-256 digest over ordered chunk provenance hashes.
-
-    Uses length-prefixed encoding per RFC 8785 to eliminate delimiter collision attacks.
-    Each hash is prefixed with its byte length as a 4-byte big-endian unsigned integer.
-    """
-    if not items:
-        return ""
-    import struct
-
-    parts: list[bytes] = []
-    for item in items:
-        h_bytes = item.provenance_hash.encode("utf-8")
-        parts.append(struct.pack(">I", len(h_bytes)))
-        parts.append(h_bytes)
-    return hashlib.sha256(b"".join(parts)).hexdigest()
+    """Compute composite SHA-256 digest over ordered chunk provenance hashes."""
+    return _contract_package_digest([item.provenance_hash for item in items])
 
 
 def compute_package_signature(
@@ -54,26 +38,35 @@ def compute_package_signature(
     provenance_digest: str,
     timestamp_utc: str,
     key: str | bytes | None = None,
+    *,
+    require_key: bool | None = None,
 ) -> str:
-    """Compute HMAC-SHA256 signature for evidence package provenance using canonical JSON.
+    """Compute HMAC-SHA256 signature for evidence package provenance using RFC 8785.
 
-    Formula: HMAC-SHA256(key, canonical_json([retrieval_id, tenant_id, query_fingerprint, provenance_digest, timestamp_utc]))
-    Returns empty string if key is not configured.
+    When ``KF_REQUIRE_SIGNATURE=true`` (or ``require_key=True``), missing signing key
+    raises ``EvidenceContractError`` (fail-closed). Otherwise returns ``""`` when
+    no key is configured for backward compatibility.
     """
     secret = key if key is not None else os.environ.get("KF_EVIDENCE_HMAC_KEY", "")
-    if not secret:
+    must_sign = (
+        require_key
+        if require_key is not None
+        else os.environ.get("KF_REQUIRE_SIGNATURE", "false").lower() in ("true", "1", "yes", "on")
+    )
+    if not secret or (isinstance(secret, str) and not secret.strip()):
+        if must_sign:
+            raise EvidenceContractError(
+                "KF_EVIDENCE_HMAC_KEY is required when KF_REQUIRE_SIGNATURE=true."
+            )
         return ""
-    if isinstance(secret, str):
-        secret_bytes = secret.encode("utf-8")
-    else:
-        secret_bytes = secret
-    tenant = tenant_id or ""
-    msg = json.dumps(
-        [retrieval_id, tenant, query_fingerprint, provenance_digest, timestamp_utc],
-        separators=(",", ":"),
-        ensure_ascii=False,
-    ).encode("utf-8")
-    return hmac.new(secret_bytes, msg, hashlib.sha256).hexdigest()
+    envelope = {
+        "retrieval_id": retrieval_id,
+        "tenant_id": tenant_id or "",
+        "query_fingerprint": query_fingerprint,
+        "provenance_digest": provenance_digest,
+        "timestamp_utc": timestamp_utc,
+    }
+    return sign_evidence_contract_rfc8785(envelope, secret_key=secret, tenant_id=tenant_id or "")
 
 
 def compute_query_fingerprint(
@@ -81,13 +74,9 @@ def compute_query_fingerprint(
     tenant_id: str | None = None,
     mode: str = "hybrid",
 ) -> str:
-    """Compute deterministic SHA-256 fingerprint for a retrieval request.
-
-    Formula: SHA-256(canonical_json([tenant_id, query_text, mode]))
-    """
+    """Compute deterministic SHA-256 fingerprint for a retrieval request."""
     tenant = tenant_id if tenant_id is not None else ""
-    msg = json.dumps([tenant, query_text, mode], separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    return hashlib.sha256(msg).hexdigest()
+    return hashlib.sha256(canonical_json_bytes([tenant, query_text, mode])).hexdigest()
 
 
 @dataclass(slots=True)
@@ -244,5 +233,3 @@ def build_evidence_package(
         tenant_id=tenant_id,
         package_signature=signature,
     )
-
-

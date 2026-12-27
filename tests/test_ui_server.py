@@ -40,13 +40,17 @@ def _make_handler(method: str, path: str, body: dict | None = None) -> Dashboard
 
 
 def test_api_health_endpoint() -> None:
+    from knowledge_fabric import __version__
+
     handler = _make_handler("GET", "/api/health")
     handler.do_GET()
 
     assert handler.send_response.call_args[0][0] == 200
     response_body = json.loads(handler.wfile.getvalue().decode("utf-8"))
     assert response_body["status"] == "ok"
-    assert response_body["postgres"] == "connected"
+    assert response_body["mode"] == "demo"
+    assert response_body["version"] == __version__
+    assert response_body["postgres"] == "not_configured"
 
 
 def test_api_approvals_endpoint() -> None:

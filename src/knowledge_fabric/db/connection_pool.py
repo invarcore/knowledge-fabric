@@ -61,7 +61,8 @@ class RLSSafeConnectionPool:
                 if val in ("on", "true", "1", "yes"):
                     conn.close()
                     raise SuperuserViolationError(
-                        "KF-01 violation: connection is running as PostgreSQL superuser"
+                        "KF-01 violation: connection is running as PostgreSQL superuser "
+                        "(has superuser privileges, is_superuser=on; KF-01)"
                     )
             except SuperuserViolationError:
                 raise

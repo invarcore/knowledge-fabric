@@ -36,6 +36,8 @@ services:
       dockerfile: Dockerfile
     container_name: knowledge-fabric-app
     restart: unless-stopped
+    entrypoint: ["knowledge-fabric-ui"]
+    command: ["--host", "0.0.0.0", "--port", "8080"]
     ports:
       - "127.0.0.1:8080:8080"
     environment:

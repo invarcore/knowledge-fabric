@@ -3,6 +3,9 @@
 -- Security best practice:
 -- Connect using a dedicated non-superuser application role rather than
 -- a database superuser. This prevents table schema drops and strictly enforces RLS.
+--
+-- IMPORTANT: Rotate the default development password immediately in non-local
+-- environments via: ALTER ROLE kf_app WITH PASSWORD '<strong-secret>';
 
 DO $$
 BEGIN
@@ -23,10 +26,10 @@ $$;
 GRANT USAGE ON SCHEMA public TO kf_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO kf_app;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO kf_app;
-GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO kf_app;
 
--- Default privileges for future tables, sequences, and functions
+-- Explicitly revoke execution of administrative/DDL helper functions from kf_app
+REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM kf_app;
+
+-- Default privileges for future tables and sequences (no blanket routine grants)
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO kf_app;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO kf_app;
-ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT EXECUTE ON ROUTINES TO kf_app;
-

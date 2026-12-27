@@ -146,6 +146,14 @@ class RetrievalPipeline:
         # Security hardening: Configurable input bounding against DoS & Injection
         safe_query = (query_text or "").strip()[: self._max_query_length]
         safe_top_k = max(1, min(top_k, self._max_top_k))
+        # Over-fetch candidate legs when a quarantining reranker is active so filtering
+        # does not silently truncate results below requested top_k.
+        should_overfetch = bool(getattr(self._reranker, "quarantine_insecure", False))
+        fetch_top_k = (
+            min(max(safe_top_k * 3, safe_top_k), self._max_top_k, self._max_rerank_candidates)
+            if should_overfetch
+            else safe_top_k
+        )
         safe_tenant = validate_tenant_id(tenant_id)
 
         normalized_mode = (mode or "hybrid").lower().strip()
@@ -169,7 +177,7 @@ class RetrievalPipeline:
             t0 = perf_counter()
             try:
                 lexical_hits = self._retrieval_store.lexical_search(
-                    safe_query, top_k=safe_top_k, source_type=source_type, tenant_id=safe_tenant
+                    safe_query, top_k=fetch_top_k, source_type=source_type, tenant_id=safe_tenant
                 )
                 lexical_status = "ok"
             except Exception as exc:
@@ -186,7 +194,7 @@ class RetrievalPipeline:
             try:
                 vector_query = self._embedding_provider.embed_texts([safe_query])[0]
                 vector_hits = self._retrieval_store.vector_search(
-                    vector_query, top_k=safe_top_k, source_type=source_type, tenant_id=safe_tenant
+                    vector_query, top_k=fetch_top_k, source_type=source_type, tenant_id=safe_tenant
                 )
                 vector_status = "ok"
             except Exception as exc:
@@ -405,10 +413,15 @@ class RetrievalPipeline:
         3. Existing hit.metadata keys are strictly preserved when attaching metadata["case_guard"].
         """
         effective_query = query_text if query_text is not None else query
+        fetch_top_k = (
+            min(max(top_k * 3, top_k), self._max_top_k)
+            if (enable_case_guard and quarantine_insecure and hasattr(self, "_max_top_k"))
+            else top_k
+        )
         try:
             raw_hits = self._execute_hybrid_search(
                 effective_query,
-                top_k=top_k,
+                top_k=fetch_top_k,
                 source_type=source_type,
                 tenant_id=tenant_id,
                 mode=mode,
@@ -416,7 +429,7 @@ class RetrievalPipeline:
                 **kwargs,
             )
         except TypeError:
-            raw_hits = self._execute_hybrid_search(effective_query, top_k=top_k)
+            raw_hits = self._execute_hybrid_search(effective_query, top_k=fetch_top_k)
 
         if not enable_case_guard:
             return list(raw_hits[:top_k])

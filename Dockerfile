@@ -25,7 +25,7 @@ RUN pip install --no-cache-dir --upgrade pip wheel setuptools && \
 FROM python:3.11-slim AS runtime
 
 LABEL org.opencontainers.image.title="Knowledge Fabric" \
-      org.opencontainers.image.description="MCP-native evidence retrieval and knowledge governance platform" \
+      org.opencontainers.image.description="MCP-native evidence retrieval platform" \
       org.opencontainers.image.vendor="Knowledge Fabric Contributors" \
       org.opencontainers.image.licenses="Apache-2.0" \
       io.modelcontextprotocol.server.name="io.github.invarcore/knowledge-fabric"
@@ -53,15 +53,11 @@ COPY --chown=fabric:fabric scripts ./scripts
 
 ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1 \
-    KF_UI_HOST="0.0.0.0" \
-    KF_UI_PORT=8080
+    PYTHONDONTWRITEBYTECODE=1
 
 USER 10001:10001
 
-EXPOSE 8080
-
-HEALTHCHECK --interval=15s --timeout=5s --start-period=5s --retries=3 \
-    CMD curl -f http://localhost:8080/api/health || exit 1
-
-ENTRYPOINT ["knowledge-fabric-ui"]
+# Default production entrypoint is the MCP server (stdio).
+# Override with `fastmcp run ... --transport sse --host 0.0.0.0 --port 8000` for HTTP/SSE,
+# or `knowledge-fabric-ui` for the demo preview console.
+ENTRYPOINT ["knowledge-fabric-mcp"]

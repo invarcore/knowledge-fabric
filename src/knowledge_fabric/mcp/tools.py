@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from knowledge_fabric.db.connection import borrow_connection
 from knowledge_fabric.embeddings.providers import EmbeddingProvider
 from knowledge_fabric.retrieval.pipeline import RetrievalPipeline
 from knowledge_fabric.retrieval.postgres import PostgresRetrievalStore
@@ -47,35 +48,35 @@ class KnowledgeFabricMCPTools:
         if self._connection_factory is not None:
             try:
                 t0 = time.monotonic()
-                conn = self._connection_factory()
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "SELECT "
-                        "(SELECT COUNT(*) FROM documents) AS doc_count, "
-                        "(SELECT COUNT(*) FROM chunks) AS chunk_count, "
-                        "(SELECT COUNT(*) FROM audit_events) AS audit_count"
-                    )
-                    row = cur.fetchone()
-                latency_ms = int((time.monotonic() - t0) * 1000)
-                if row:
-                    result["document_count"] = int(row[0])
-                    result["chunk_count"] = int(row[1])
-                    result["audit_event_count"] = int(row[2])
-                result["db_latency_ms"] = latency_ms
-                result["db_status"] = "connected"
-
-                if self._embedding_provider:
-                    try:
-                        from knowledge_fabric.db.dimension_guard import check_embedding_dimension
-                        check_embedding_dimension(
-                            conn,
-                            provider_dimension=self._embedding_provider.dimension,
-                            provider_name=type(self._embedding_provider).__name__,
+                with borrow_connection(self._connection_factory) as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT "
+                            "(SELECT COUNT(*) FROM documents) AS doc_count, "
+                            "(SELECT COUNT(*) FROM chunks) AS chunk_count, "
+                            "(SELECT COUNT(*) FROM audit_events) AS audit_count"
                         )
-                        result["dimension_check"] = "match"
-                    except Exception as dim_err:
-                        result["dimension_check"] = "mismatch"
-                        result["dimension_warning"] = str(dim_err)
+                        row = cur.fetchone()
+                    latency_ms = int((time.monotonic() - t0) * 1000)
+                    if row:
+                        result["document_count"] = int(row[0])
+                        result["chunk_count"] = int(row[1])
+                        result["audit_event_count"] = int(row[2])
+                    result["db_latency_ms"] = latency_ms
+                    result["db_status"] = "connected"
+
+                    if self._embedding_provider:
+                        try:
+                            from knowledge_fabric.db.dimension_guard import check_embedding_dimension
+                            check_embedding_dimension(
+                                conn,
+                                provider_dimension=self._embedding_provider.dimension,
+                                provider_name=type(self._embedding_provider).__name__,
+                            )
+                            result["dimension_check"] = "match"
+                        except Exception as dim_err:
+                            result["dimension_check"] = "mismatch"
+                            result["dimension_warning"] = str(dim_err)
             except Exception as exc:
                 result["db_status"] = "error"
                 result["db_error"] = str(exc)

@@ -179,8 +179,24 @@ def test_ui_policy_test_endpoint_denies_smuggled_action() -> None:
     assert "failed syntax validation" in res["reason"]
 
 
-def test_ui_post_approval_generates_hmac_signature() -> None:
-    """Posting an approval decision in the UI server must generate a valid HMAC signature."""
+def test_ui_post_approval_generates_hmac_signature(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Posting an approval decision signs only when FABRIC_SIGNING_KEY is configured."""
+    # Unsigned in demo mode when key is absent (no hardcoded fallback secret)
+    monkeypatch.delenv("FABRIC_SIGNING_KEY", raising=False)
+    handler_unsigned = _make_handler(
+        "POST",
+        "/api/approvals/appr_test_01/decision",
+        {"decision": "Approved", "reviewer": "secops@corp.com", "comment": "Verified"},
+    )
+    handler_unsigned.do_POST()
+    assert handler_unsigned.send_response.call_args[0][0] == 200
+    res_unsigned = json.loads(handler_unsigned.wfile.getvalue().decode("utf-8"))
+    assert res_unsigned["signed"] is False
+    assert res_unsigned["signature"] == ""
+    assert res_unsigned["mode"] == "demo"
+
+    # Signed when explicit key is provided
+    monkeypatch.setenv("FABRIC_SIGNING_KEY", "unit-test-explicit-hmac-key-32bytes")
     handler = _make_handler(
         "POST",
         "/api/approvals/appr_test_01/decision",
@@ -192,6 +208,7 @@ def test_ui_post_approval_generates_hmac_signature() -> None:
     res = json.loads(handler.wfile.getvalue().decode("utf-8"))
     assert res["decision"] == "Approved"
     assert res["status"] == "resolved"
+    assert res["signed"] is True
     assert "signature" in res
     assert len(res["signature"]) == 64
     assert res["algorithm"] == "HMAC-SHA256"

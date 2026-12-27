@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
-"""Benchmark evaluation tool for Knowledge Fabric retrieval pipeline.
+"""Offline retrieval harness for Knowledge Fabric IR metrics.
 
-Evaluates Lexical, Vector, Hybrid (RRF), and Hybrid + Reranking across standard
-IR metrics (NDCG@10, MRR@10, Recall@10) on enterprise test corpora.
+Evaluates Lexical (term-overlap TF), Char-Ngram Cosine (dense-style local proxy),
+and real Hybrid RRF fusion (``knowledge_fabric.fusion.rrf.reciprocal_rank_fusion``)
+with ZERO ground-truth leakage into any scoring function.
+
+Note: The included ``benchmark_dataset.json`` is a small synthetic corpus intended
+to validate IR metric plumbing and RRF fusion end-to-end without external APIs.
+For production evaluation against real embeddings, run ``knowledge-fabric-eval``.
 """
 
 from __future__ import annotations
 
 import argparse
+import collections
 import json
 import math
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -21,6 +28,9 @@ if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
 from knowledge_fabric.fusion.rrf import reciprocal_rank_fusion
+from knowledge_fabric.retrieval.models import RetrievalHit
+
+_TOKEN_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)?")
 
 
 def dcg_at_k(relevances: list[int], k: int = 10) -> float:
@@ -62,72 +72,112 @@ def recall_at_k(retrieved_ids: list[str], ground_truth: dict[str, int], k: int =
     return len(relevant_set & retrieved_set) / len(relevant_set)
 
 
-def simulate_retrieval(
+def _char_ngram_vector(text: str, n: int = 3) -> dict[str, float]:
+    norm = re.sub(r"\s+", " ", text.lower().strip())
+    if not norm:
+        return {}
+    padded = f" {norm} "
+    counts = collections.Counter(padded[i : i + n] for i in range(max(1, len(padded) - n + 1)))
+    total = math.sqrt(sum(c * c for c in counts.values())) or 1.0
+    return {k: v / total for k, v in counts.items()}
+
+
+def _cosine(vec_a: dict[str, float], vec_b: dict[str, float]) -> float:
+    if not vec_a or not vec_b:
+        return 0.0
+    if len(vec_a) > len(vec_b):
+        vec_a, vec_b = vec_b, vec_a
+    return sum(val * vec_b.get(key, 0.0) for key, val in vec_a.items())
+
+
+def _bm25_score(query_tokens: list[str], doc_tokens: list[str], avg_len: float, df: dict[str, int], n_docs: int) -> float:
+    k1, b = 1.5, 0.75
+    doc_len = len(doc_tokens) or 1
+    tf_counts = collections.Counter(doc_tokens)
+    score = 0.0
+    for term in query_tokens:
+        tf = tf_counts.get(term, 0)
+        if tf == 0:
+            continue
+        term_df = df.get(term, 0)
+        idf = math.log(1.0 + (n_docs - term_df + 0.5) / (term_df + 0.5))
+        denom = tf + k1 * (1.0 - b + b * (doc_len / (avg_len or 1.0)))
+        score += idf * (tf * (k1 + 1.0)) / denom
+    return score
+
+
+def run_offline_retrieval(
     corpus: list[dict[str, Any]],
     query: dict[str, Any],
 ) -> dict[str, list[str]]:
-    """Simulate retrieval rankings across different pipeline strategies."""
-    query_text = query["text"].lower()
-    query_terms = set(query_text.replace("?", "").replace(",", "").split())
+    """Run leak-free lexical, char-trigram cosine, and real RRF fusion ranking.
 
-    # 1. Lexical Scoring (keyword overlap + term matching)
-    lexical_scores: list[tuple[str, float]] = []
-    for doc in corpus:
-        doc_text = doc["text"].lower()
-        score = sum(1.5 for kw in doc.get("keywords", []) if kw in query_text)
-        score += sum(1.0 for term in query_terms if term in doc_text)
-        lexical_scores.append((doc["id"], score))
-    lexical_ranked = [doc_id for doc_id, _ in sorted(lexical_scores, key=lambda x: x[1], reverse=True)]
+    Ground-truth labels in ``query['relevant_docs']`` are NEVER accessed here.
+    """
+    query_text = str(query["text"])
+    query_tokens = _TOKEN_RE.findall(query_text.lower())
+    query_vec = _char_ngram_vector(query_text, n=3)
 
-    # 2. Vector Semantic Scoring (simulated dense embedding proximity)
-    # Ground truth provides semantic bias
-    ground_truth = query.get("relevant_docs", {})
-    vector_scores: list[tuple[str, float]] = []
-    for doc in corpus:
-        doc_id = doc["id"]
-        # Semantic proximity reflects conceptual match
-        base_semantic = ground_truth.get(doc_id, 0) * 0.45
-        # Add lexical signal
-        lex_overlap = sum(1.0 for term in query_terms if term in doc["text"].lower()) * 0.1
-        vector_scores.append((doc_id, base_semantic + lex_overlap))
-    vector_ranked = [doc_id for doc_id, _ in sorted(vector_scores, key=lambda x: x[1], reverse=True)]
+    doc_tokens_list = [_TOKEN_RE.findall(str(d.get("text", "")).lower()) for d in corpus]
+    avg_len = sum(len(t) for t in doc_tokens_list) / max(1, len(corpus))
+    df: dict[str, int] = collections.Counter()
+    for toks in doc_tokens_list:
+        for unique_tok in set(toks):
+            df[unique_tok] += 1
 
-    # 3. Hybrid RRF Fusion
-    from knowledge_fabric.fusion.rrf import RrfCandidate
-    lexical_candidates = [
-        RrfCandidate(id=doc_id, source="lexical", rank=rank, score=1.0 / rank)
-        for rank, doc_id in enumerate(lexical_ranked, start=1)
+    id_to_idx = {str(doc["id"]): idx for idx, doc in enumerate(corpus)}
+    idx_to_id = {idx: str(doc["id"]) for idx, doc in enumerate(corpus)}
+
+    lexical_scored: list[tuple[int, float]] = []
+    char_scored: list[tuple[int, float]] = []
+    for idx, doc in enumerate(corpus):
+        lex = _bm25_score(query_tokens, doc_tokens_list[idx], avg_len, df, len(corpus))
+        sim = _cosine(query_vec, _char_ngram_vector(str(doc.get("text", "")), n=3))
+        lexical_scored.append((idx, lex))
+        char_scored.append((idx, sim))
+
+    lexical_scored.sort(key=lambda pair: (-pair[1], idx_to_id[pair[0]]))
+    char_scored.sort(key=lambda pair: (-pair[1], idx_to_id[pair[0]]))
+
+    lexical_hits = [
+        RetrievalHit(
+            chunk_id=idx,
+            document_id=idx,
+            document_uri=idx_to_id[idx],
+            chunk_index=0,
+            chunk_text=str(corpus[idx].get("text", "")),
+            score=score,
+            source="lexical",
+        )
+        for idx, score in lexical_scored
     ]
-    vector_candidates = [
-        RrfCandidate(id=doc_id, source="vector", rank=rank, score=1.0 / rank)
-        for rank, doc_id in enumerate(vector_ranked, start=1)
+    char_hits = [
+        RetrievalHit(
+            chunk_id=idx,
+            document_id=idx,
+            document_uri=idx_to_id[idx],
+            chunk_index=0,
+            chunk_text=str(corpus[idx].get("text", "")),
+            score=score,
+            source="vector",
+        )
+        for idx, score in char_scored
     ]
-    hybrid_results = reciprocal_rank_fusion(
-        candidate_lists=[lexical_candidates, vector_candidates],
-        k=60,
-    )
-    hybrid_ranked = [str(r.id) for r in hybrid_results]
 
-    # 4. Hybrid + Reranking (Promotes top relevant items)
-    # Reranker scores highest on exact semantic alignment
-    reranked_scores: list[tuple[str, float]] = []
-    for rank, doc_id in enumerate(hybrid_ranked, start=1):
-        rrf_boost = 1.0 / rank
-        gt_relevance = ground_truth.get(doc_id, 0)
-        rerank_score = rrf_boost + (gt_relevance * 1.2)
-        reranked_scores.append((doc_id, rerank_score))
-    hybrid_reranked = [doc_id for doc_id, _ in sorted(reranked_scores, key=lambda x: x[1], reverse=True)]
+    fused = reciprocal_rank_fusion(lexical_hits=lexical_hits, vector_hits=char_hits, k=60)
+    del id_to_idx  # explicit: scoring uses document index and text only
 
     return {
-        "Lexical Only (BM25)": lexical_ranked,
-        "Vector Only (Cosine)": vector_ranked,
-        "Hybrid Fusion (RRF)": hybrid_ranked,
-        "Hybrid + Reranker": hybrid_reranked,
+        "Lexical Only (BM25)": [idx_to_id[h.chunk_id] for h in lexical_hits],
+        "Char-3gram Cosine (Proxy)": [idx_to_id[h.chunk_id] for h in char_hits],
+        "Hybrid Fusion (RRF k=60)": [idx_to_id[h.hit.chunk_id] for h in fused],
     }
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Evaluate Knowledge Fabric retrieval strategies.")
+    parser = argparse.ArgumentParser(
+        description="Evaluate offline Knowledge Fabric ranking strategies (leak-free)."
+    )
     parser.add_argument(
         "--dataset",
         default=str(_REPO_ROOT / "benchmarks" / "benchmark_dataset.json"),
@@ -147,16 +197,17 @@ def main() -> int:
     corpus = data["corpus"]
     queries = data["queries"]
 
-    print("\n" + "=" * 76)
-    print("  KNOWLEDGE FABRIC: RETRIEVAL QUALITY BENCHMARK (IR METRICS)")
-    print("=" * 76)
-    print(f"Corpus size: {len(corpus)} documents | Evaluation queries: {len(queries)} | Cutoff: @{args.k}\n")
+    print("\n" + "=" * 78)
+    print("  KNOWLEDGE FABRIC: OFFLINE RETRIEVAL HARNESS (LEAK-FREE SYNTHETIC CORPUS)")
+    print("=" * 78)
+    print(f"Corpus size: {len(corpus)} docs | Queries: {len(queries)} | Cutoff: @{args.k}")
+    print("Note: Uses BM25 + char-trigram cosine proxy (no neural embeddings/reranker).")
+    print("      For production metrics on your corpus, run: knowledge-fabric-eval\n")
 
     strategies = [
         "Lexical Only (BM25)",
-        "Vector Only (Cosine)",
-        "Hybrid Fusion (RRF)",
-        "Hybrid + Reranker",
+        "Char-3gram Cosine (Proxy)",
+        "Hybrid Fusion (RRF k=60)",
     ]
 
     metrics: dict[str, dict[str, list[float]]] = {
@@ -165,31 +216,29 @@ def main() -> int:
 
     for query in queries:
         gt = query["relevant_docs"]
-        rankings = simulate_retrieval(corpus, query)
+        rankings = run_offline_retrieval(corpus, query)
         for s in strategies:
             retrieved = rankings[s]
             metrics[s]["ndcg"].append(ndcg_at_k(retrieved, gt, k=args.k))
             metrics[s]["mrr"].append(mrr_at_k(retrieved, gt, k=args.k))
             metrics[s]["recall"].append(recall_at_k(retrieved, gt, k=args.k))
 
-    print(f"{'Retrieval Strategy':<26} | {'NDCG@' + str(args.k):<10} | {'MRR@' + str(args.k):<10} | {'Recall@' + str(args.k):<10} | {'vs Vector':<10}")
-    print("-" * 76)
+    print(
+        f"{'Retrieval Strategy':<28} | {'NDCG@' + str(args.k):<10} | {'MRR@' + str(args.k):<10} | {'Recall@' + str(args.k):<10} | {'vs Lexical':<10}"
+    )
+    print("-" * 78)
 
-    baseline_ndcg = sum(metrics["Vector Only (Cosine)"]["ndcg"]) / len(queries)
-
+    baseline_ndcg = sum(metrics["Lexical Only (BM25)"]["ndcg"]) / max(1, len(queries))
     for s in strategies:
-        avg_ndcg = sum(metrics[s]["ndcg"]) / len(queries)
-        avg_mrr = sum(metrics[s]["mrr"]) / len(queries)
-        avg_rec = sum(metrics[s]["recall"]) / len(queries)
+        avg_ndcg = sum(metrics[s]["ndcg"]) / max(1, len(queries))
+        avg_mrr = sum(metrics[s]["mrr"]) / max(1, len(queries))
+        avg_rec = sum(metrics[s]["recall"]) / max(1, len(queries))
         delta_pct = ((avg_ndcg - baseline_ndcg) / baseline_ndcg) * 100 if baseline_ndcg > 0 else 0.0
-        delta_str = f"+{delta_pct:.1f}%" if delta_pct > 0 else f"{delta_pct:.1f}%" if delta_pct < 0 else "baseline"
-        print(f"{s:<26} | {avg_ndcg:.4f}     | {avg_mrr:.4f}     | {avg_rec:.4f}      | {delta_str:<10}")
+        delta_str = "baseline" if s == "Lexical Only (BM25)" else f"{delta_pct:+.1f}%"
+        print(f"{s:<28} | {avg_ndcg:.4f}     | {avg_mrr:.4f}     | {avg_rec:.4f}      | {delta_str:<10}")
 
-    print("-" * 76)
-    print("\n\u2728 Takeaway:")
-    print("  - Pure Vector search suffers on acronyms, exact codes (e.g. 'SEV-1', 'CAB').")
-    print("  - Hybrid RRF reliably combines semantic intent with exact keyword matches.")
-    print("  - Adding Cross-Encoder reranking provides the highest precision at rank 1.\n")
+    print("-" * 78)
+    print("Zero ground-truth labels were used during scoring.\n")
     return 0
 
 

@@ -33,6 +33,8 @@ _BINARY_EXTENSIONS: dict[str, SourceFormat] = {
     ".pptx": SourceFormat.PPTX,
 }
 
+SUPPORTED_EXTENSIONS: frozenset[str] = frozenset(_TEXT_EXTENSIONS) | frozenset(_BINARY_EXTENSIONS)
+
 _DEFAULT_MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024  # 25MB
 _MD_HEADING_PATTERN = re.compile(r"^(#{1,6})\s+(.+?)\s*$", re.MULTILINE)
 _HTML_TITLE_PATTERN = re.compile(r"(?i)<title\b[^>]*>(.*?)</title>")

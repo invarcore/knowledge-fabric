@@ -1,7 +1,12 @@
 # Copyright 2026 Invarcore Organization
 # SPDX-License-Identifier: Apache-2.0
 
-"""Lightweight HTTP server for Knowledge Fabric & Intent Fabric Admin UI."""
+"""Demo/Preview HTTP console for Knowledge Fabric.
+
+Serves static assets and sample fixture endpoints to preview the governance UI
+without requiring a live PostgreSQL cluster. Responses explicitly mark
+``"mode": "demo"`` and never claim live database connectivity.
+"""
 
 from __future__ import annotations
 
@@ -18,7 +23,10 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from knowledge_fabric import __version__
+
 logger = logging.getLogger("knowledge_fabric.ui")
+
 
 def _resolve_static_dir() -> Path:
     candidates = [
@@ -32,11 +40,12 @@ def _resolve_static_dir() -> Path:
             return c
     return candidates[0]
 
+
 _STATIC_DIR = _resolve_static_dir()
 
 
 class DashboardRequestHandler(SimpleHTTPRequestHandler):
-    """Handles REST API requests and serves dashboard static assets."""
+    """Handles demo REST API requests and serves dashboard static assets."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, directory=str(_STATIC_DIR), **kwargs)
@@ -96,19 +105,20 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
     def _handle_health(self) -> None:
         self._send_json({
             "status": "ok",
-            "version": "0.1.1",
-            "postgres": "connected",
+            "mode": "demo",
+            "version": __version__,
+            "postgres": "not_configured",
             "embedding_provider": os.environ.get("EMBEDDING_PROVIDER", "ollama"),
-            "planner": os.environ.get("INTENT_PLANNER", "ollama"),
+            "warning": "UI console runs in demo preview mode using sample fixtures (not connected to PostgreSQL).",
         })
 
     def _handle_get_approvals(self) -> None:
-        # Sample active approvals queue
         self._send_json([
             {
                 "approval_id": "appr_sec_7a2f",
                 "tenant_id": "security-ops",
-                "summary": "Emergency access review for user jdoe@corp.com",
+                "mode": "demo",
+                "summary": "Emergency access review for user jdoe@corp.com (sample fixture)",
                 "source": "access_control_standard.md §4.2",
                 "requires_approval": True,
                 "reasons": [
@@ -132,36 +142,48 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
         reviewer = str(body.get("reviewer", "admin@corp.com"))
 
         timestamp = datetime.now(UTC).isoformat()
-        secret_key = os.environ.get("FABRIC_SIGNING_KEY", "fabric-insecure-dev-hmac-key-change-in-production")
-        canonical = f"{approval_id}|plan_sec_demo|step_01|{decision.strip().lower()}|{reviewer}|{timestamp}"
-        signature = hmac.new(secret_key.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
-
-        self._send_json({
+        secret_key = os.environ.get("FABRIC_SIGNING_KEY", "").strip()
+        payload: dict[str, Any] = {
             "approval_id": approval_id,
             "decision": decision,
             "status": "resolved",
+            "mode": "demo",
+            "persisted": False,
             "reviewer": reviewer,
             "comment": comment,
             "timestamp": timestamp,
-            "signature": signature,
-            "algorithm": "HMAC-SHA256",
-        })
+        }
+        if secret_key:
+            canonical = f"{approval_id}|plan_sec_demo|step_01|{decision.strip().lower()}|{reviewer}|{timestamp}"
+            payload["signature"] = hmac.new(
+                secret_key.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256
+            ).hexdigest()
+            payload["algorithm"] = "HMAC-SHA256"
+            payload["signed"] = True
+        else:
+            payload["signature"] = ""
+            payload["signed"] = False
+            payload["warning"] = "FABRIC_SIGNING_KEY not configured; decision is unsigned (demo preview)."
+
+        self._send_json(payload)
 
     def _handle_get_audit(self) -> None:
         self._send_json([
             {
                 "event_type": "retrieval_run",
+                "mode": "demo",
                 "actor": "analyst@corp.com",
                 "tenant_id": "security-ops",
-                "details": "Query: 'What is the process for emergency access provisioning?'",
-                "latency_ms": 8,
+                "details": "[Sample fixture] Query: 'What is the process for emergency access provisioning?'",
+                "latency_ms": 0,
                 "timestamp": "2026-09-06T15:00:00Z",
             },
             {
                 "event_type": "policy_evaluation",
+                "mode": "demo",
                 "actor": "policy_engine",
                 "tenant_id": "security-ops",
-                "details": "Evaluated plan_8b2e -> REQUIRES_APPROVAL (rules: ticket_*, notification_send)",
+                "details": "[Sample fixture] Evaluated plan_8b2e -> REQUIRES_APPROVAL (rules: ticket_*, notification_send)",
                 "timestamp": "2026-09-06T14:58:00Z",
             },
         ])
@@ -171,38 +193,42 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
         query = str(body.get("query", "emergency access")).strip()[:1000]
         tenant_id = str(body.get("tenant_id", "default")).strip()
 
-        import re
         if not re.match(r"^[a-zA-Z0-9_-]{1,64}$", tenant_id):
-            self._send_json({"error": f"Invalid tenant_id '{tenant_id}'. Must match ^[a-zA-Z0-9_-]{{1,64}}$."}, status=HTTPStatus.BAD_REQUEST)
+            self._send_json(
+                {"error": f"Invalid tenant_id '{tenant_id}'. Must match ^[a-zA-Z0-9_-]{{1,64}}$."},
+                status=HTTPStatus.BAD_REQUEST,
+            )
             return
 
         self._send_json({
+            "mode": "demo",
             "query": query,
             "tenant_id": tenant_id,
-            "latency_ms": 7,
+            "warning": "Returning static sample fixtures; connect via MCP server for live PostgreSQL retrieval.",
             "hits": [
                 {
-                    "score": 0.9416,
+                    "score": None,
                     "source": "access_control_standard.md §4.2",
-                    "snippet": "Emergency access provisioning requires explicit CISO or designated Incident Commander sign-off.",
+                    "snippet": "[Sample fixture] Emergency access provisioning requires explicit CISO or designated Incident Commander sign-off.",
                 },
                 {
-                    "score": 0.8120,
+                    "score": None,
                     "source": "change_management_policy.md §2.2",
-                    "snippet": "All emergency changes must be logged and linked directly to an active P1/P2 incident record.",
+                    "snippet": "[Sample fixture] All emergency changes must be logged and linked directly to an active P1/P2 incident record.",
                 },
             ],
         })
 
     def _handle_get_policies(self) -> None:
         self._send_json({
+            "mode": "demo",
             "rules": [
                 {"pattern": "db_*", "decision": "deny", "priority": 100, "reason": "Destructive database operations are prohibited."},
                 {"pattern": "external_write", "decision": "deny", "priority": 100, "reason": "Direct writes outside sandbox are forbidden."},
                 {"pattern": "ticket_*", "decision": "requires_approval", "priority": 50, "reason": "Ticket creation requires human approval."},
                 {"pattern": "notification_send", "decision": "requires_approval", "priority": 50, "reason": "User notifications require review."},
                 {"pattern": "analysis_*", "decision": "allow", "priority": 10, "reason": "Read-only actions are pre-approved."},
-            ]
+            ],
         })
 
     def _handle_post_policy_test(self) -> None:
@@ -211,6 +237,7 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
         action_regex = os.getenv("INTENT_ACTION_SYNTAX_REGEX", r"^[a-zA-Z0-9_.:-]{1,128}$")
         if not re.match(action_regex, raw_action):
             self._send_json({
+                "mode": "demo",
                 "action": raw_action,
                 "decision": "deny",
                 "reason": f"Security violation: action '{raw_action}' failed syntax validation. Must match {action_regex}.",
@@ -219,23 +246,23 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
 
         action = raw_action.strip().lower()
         if action.startswith("db_") or "drop" in action:
-            self._send_json({"action": action, "decision": "deny", "reason": "Destructive operations are strictly prohibited."})
+            self._send_json({"mode": "demo", "action": action, "decision": "deny", "reason": "Destructive operations are strictly prohibited."})
         elif action.startswith(("ticket_", "notification_")) or "create" in action:
-            self._send_json({"action": action, "decision": "requires_approval", "reason": "External actions require human review."})
+            self._send_json({"mode": "demo", "action": action, "decision": "requires_approval", "reason": "External actions require human review."})
         else:
-            self._send_json({"action": action, "decision": "allow", "reason": "Read-only inspection pre-approved."})
+            self._send_json({"mode": "demo", "action": action, "decision": "allow", "reason": "Read-only inspection pre-approved."})
 
 
 def run_ui_server(host: str = "127.0.0.1", port: int = 8080) -> None:
     server_address = (host, port)
     httpd = ThreadingHTTPServer(server_address, DashboardRequestHandler)
-    print("\n\U0001f310 Knowledge Fabric & Intent Fabric Admin Console")
+    print(f"\nKnowledge Fabric Demo Console (v{__version__} - sample fixtures, not live DB)")
     print(f"   Dashboard running at: http://{host}:{port}/")
     print("   Press Ctrl+C to stop.\n")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
-        print("\nStopping Admin Console...")
+        print("\nStopping Demo Console...")
     finally:
         httpd.server_close()
 
@@ -243,7 +270,7 @@ def run_ui_server(host: str = "127.0.0.1", port: int = 8080) -> None:
 def main(argv: list[str] | None = None) -> int:
     default_host = os.getenv("KF_UI_HOST", "127.0.0.1")
     default_port = int(os.getenv("KF_UI_PORT", "8080"))
-    parser = argparse.ArgumentParser(description="Run the Knowledge Fabric & Intent Fabric Admin Dashboard.")
+    parser = argparse.ArgumentParser(description="Run the Knowledge Fabric Demo Preview Console (sample fixtures).")
     parser.add_argument("--host", default=default_host, help=f"Host interface (default: {default_host})")
     parser.add_argument("--port", type=int, default=default_port, help=f"Port number (default: {default_port})")
     args = parser.parse_args(argv)

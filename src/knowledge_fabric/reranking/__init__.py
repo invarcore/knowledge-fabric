@@ -193,17 +193,26 @@ def _extract_code_candidate(text: str, document_uri: str) -> str:
     return ""
 
 
+_TEST_OR_DOC_URI_RE = re.compile(
+    r"(^|/)(tests?|docs?|examples?)/|(^|/)test_[^/]+\.py$|_test\.py$",
+    re.IGNORECASE,
+)
+
+
 @dataclass(slots=True)
 class CaseGuardReranker:
     """CASE-Bench security reranker wrapping RetrievalPipeline / HybridHit results.
 
-    Boosts verified security safeguards (1.35x default) and quarantines or
-    penalizes insecure code exemplars (arXiv:2611.06294).
+    Re-validates code chunks deterministically (never trusting unverified metadata
+    alone to suppress quarantine), respects ``origin_verified`` exemptions (G5),
+    and optionally boosts verified security safeguards (1.35x default).
     """
 
     safeguard_boost: float = 1.35
     insecure_penalty: float = 0.15
     quarantine_insecure: bool = True
+    quarantine_tests: bool | None = None
+    award_safeguard_boost: bool = True
 
     def rerank(self, query_text: str, hits: list[Any], top_n: int) -> list[Any]:
         del query_text
@@ -215,30 +224,43 @@ class CaseGuardReranker:
             inner = getattr(item, "hit", item)
             meta = dict(getattr(inner, "metadata", {}) or {})
             sym = str(meta.get("symbol_name") or meta.get("heading_path") or "")
+            doc_uri = str(getattr(inner, "document_uri", "") or "")
+            chunk_text = str(getattr(inner, "chunk_text", "") or "")
 
-            if "is_security_safeguard" in meta and "has_insecure_exemplar" in meta:
+            code_text = _extract_code_candidate(chunk_text, doc_uri)
+            if code_text:
+                is_safe, is_insec, safe_sigs, insec_sigs = classify_code_chunk_security(
+                    code_text,
+                    symbol_name=sym,
+                    source_uri=doc_uri,
+                    award_safeguard_boost=self.award_safeguard_boost,
+                )
+            elif "is_security_safeguard" in meta and "has_insecure_exemplar" in meta:
                 is_safe = bool(meta["is_security_safeguard"])
                 is_insec = bool(meta["has_insecure_exemplar"])
                 safe_sigs = tuple(meta.get("safeguard_signals", ()))
                 insec_sigs = tuple(meta.get("insecure_signals", ()))
             else:
-                code_text = _extract_code_candidate(
-                    getattr(inner, "chunk_text", ""),
-                    getattr(inner, "document_uri", ""),
-                )
-                if code_text:
-                    is_safe, is_insec, safe_sigs, insec_sigs = classify_code_chunk_security(
-                        code_text, symbol_name=sym
-                    )
-                else:
-                    is_safe, is_insec, safe_sigs, insec_sigs = False, False, (), ()
+                is_safe, is_insec, safe_sigs, insec_sigs = False, False, (), ()
 
-            if is_insec and self.quarantine_insecure:
+            # G5: exempt test/doc paths only when origin_verified=True (or explicit override)
+            is_test_path = bool(doc_uri and _TEST_OR_DOC_URI_RE.search(doc_uri.replace("\\", "/")))
+            is_verified_test_or_doc = is_test_path and (meta.get("origin_verified") is True)
+            if self.quarantine_tests is False:
+                is_exempt = is_test_path
+            elif self.quarantine_tests is True:
+                is_exempt = False
+            else:
+                is_exempt = is_verified_test_or_doc
+
+            if is_insec and self.quarantine_insecure and not is_exempt:
                 continue
 
             base_score = float(getattr(item, "fused_score", getattr(inner, "score", 0.0)))
             adjusted = base_score
-            if is_safe:
+            if is_verified_test_or_doc:
+                adjusted = round(base_score, 6)
+            elif is_safe and self.award_safeguard_boost:
                 adjusted = round(base_score * self.safeguard_boost, 6)
             elif is_insec:
                 adjusted = round(base_score * self.insecure_penalty, 6)

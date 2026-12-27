@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+from knowledge_fabric.db.connection import borrow_connection
 from knowledge_fabric.retrieval.models import RetrievalHit
 
 ConnectionFactory = Callable[[], Any]
@@ -238,14 +239,14 @@ class PostgresRetrievalStore:
         params: list[Any],
         tenant_id: str | None = None,
     ) -> list[tuple[Any, ...]]:
-        connection = self._connection_factory()
-        with connection.cursor() as cursor:
-            # Mode 2 (RLS): set session variable so Postgres RLS policies fire.
-            # If tenant_id is None, set to empty string to ensure fail-closed isolation.
-            effective_session_tenant = tenant_id if tenant_id is not None else ""
-            cursor.execute("SELECT set_config('app.tenant_id', %s, true)", [effective_session_tenant])
-            cursor.execute(sql, params)
-            rows = cursor.fetchall()
+        with borrow_connection(self._connection_factory) as connection:
+            with connection.cursor() as cursor:
+                # Mode 2 (RLS): set session variable so Postgres RLS policies fire.
+                # If tenant_id is None, set to empty string to ensure fail-closed isolation.
+                effective_session_tenant = tenant_id if tenant_id is not None else ""
+                cursor.execute("SELECT set_config('app.tenant_id', %s, true)", [effective_session_tenant])
+                cursor.execute(sql, params)
+                rows = cursor.fetchall()
         return rows
 
     @staticmethod

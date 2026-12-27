@@ -34,7 +34,12 @@ import urllib.request
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
-from knowledge_fabric.chunking.case_guard import classify_code_chunk_security
+from knowledge_fabric.chunking.case_guard import (
+    DEFAULT_INSECURE_PENALTY,
+    DEFAULT_SAFEGUARD_BOOST,
+    classify_code_chunk_security,
+    detect_code_language,
+)
 from knowledge_fabric.retrieval.models import RetrievalHit
 
 
@@ -205,19 +210,34 @@ class CaseGuardReranker:
 
     Re-validates code chunks deterministically (never trusting unverified metadata
     alone to suppress quarantine), respects ``origin_verified`` exemptions (G5),
-    and optionally boosts verified security safeguards (1.35x default).
+    and optionally boosts verified security safeguards (1.35x default) bounded to
+    same-language candidates meeting ``boost_relevance_floor`` of the top hit.
     """
 
-    safeguard_boost: float = 1.35
-    insecure_penalty: float = 0.15
+    safeguard_boost: float = DEFAULT_SAFEGUARD_BOOST
+    insecure_penalty: float = DEFAULT_INSECURE_PENALTY
     quarantine_insecure: bool = True
     quarantine_tests: bool | None = None
     award_safeguard_boost: bool = True
+    language_scoped_boost: bool = True
+    boost_relevance_floor: float = 0.70
 
     def rerank(self, query_text: str, hits: list[Any], top_n: int) -> list[Any]:
         del query_text
         if not hits or top_n <= 0:
             return []
+
+        base_scores = [
+            float(getattr(item, "fused_score", getattr(getattr(item, "hit", item), "score", 0.0)))
+            for item in hits
+        ]
+        top_base_score = max(base_scores) if base_scores else 0.0
+        top_idx = base_scores.index(top_base_score) if base_scores else 0
+        top_inner = getattr(hits[top_idx], "hit", hits[top_idx])
+        primary_lang = detect_code_language(
+            str(getattr(top_inner, "document_uri", "") or ""),
+            getattr(top_inner, "metadata", None),
+        )
 
         scored: list[tuple[float, int, Any]] = []
         for idx, item in enumerate(hits):
@@ -256,12 +276,24 @@ class CaseGuardReranker:
             if is_insec and self.quarantine_insecure and not is_exempt:
                 continue
 
-            base_score = float(getattr(item, "fused_score", getattr(inner, "score", 0.0)))
+            base_score = base_scores[idx]
+            cand_lang = detect_code_language(doc_uri, meta)
+            lang_compatible = (
+                (not self.language_scoped_boost)
+                or (not primary_lang)
+                or (not cand_lang)
+                or (cand_lang == primary_lang)
+                or ({cand_lang, primary_lang} == {"javascript", "typescript"})
+            )
+            meets_floor = top_base_score <= 0.0 or base_score >= (top_base_score * self.boost_relevance_floor)
+
             adjusted = base_score
+            boost_applied = False
             if is_verified_test_or_doc:
                 adjusted = round(base_score, 6)
-            elif is_safe and self.award_safeguard_boost:
+            elif is_safe and self.award_safeguard_boost and lang_compatible and meets_floor:
                 adjusted = round(base_score * self.safeguard_boost, 6)
+                boost_applied = True
             elif is_insec:
                 adjusted = round(base_score * self.insecure_penalty, 6)
 
@@ -273,6 +305,8 @@ class CaseGuardReranker:
                 "safeguard_signals": list(safe_sigs),
                 "insecure_signals": list(insec_sigs),
                 "adjusted_score": adjusted,
+                "language": cand_lang,
+                "boost_applied": boost_applied,
             }
 
             if hasattr(item, "hit") and hasattr(item, "fused_score"):

@@ -18,6 +18,43 @@ import textwrap
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
+DEFAULT_INSECURE_PENALTY: float = 0.25
+DEFAULT_SAFEGUARD_BOOST: float = 1.35
+
+_LANG_BY_EXT: dict[str, str] = {
+    ".py": "python",
+    ".pyi": "python",
+    ".js": "javascript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".jsx": "javascript",
+    ".ts": "typescript",
+    ".tsx": "typescript",
+    ".go": "go",
+    ".rs": "rust",
+    ".java": "java",
+}
+
+
+def detect_code_language(source_uri: str = "", metadata: Mapping[str, Any] | None = None) -> str:
+    """Infer coarse code language from metadata or URI suffix (empty string if unknown)."""
+    if metadata:
+        raw_lang = str(metadata.get("language") or "").strip().lower()
+        if raw_lang in ("py", "python"):
+            return "python"
+        if raw_lang in ("js", "jsx", "javascript", "node"):
+            return "javascript"
+        if raw_lang in ("ts", "tsx", "typescript"):
+            return "typescript"
+        if raw_lang:
+            return raw_lang
+    lower = (source_uri or "").lower().split("?", 1)[0]
+    for ext, lang in _LANG_BY_EXT.items():
+        if lower.endswith(ext):
+            return lang
+    return ""
+
+
 SAFEGUARD_NAME_PATTERNS: tuple[str, ...] = (
     "sanitize",
     "validate",
@@ -611,9 +648,9 @@ def classify_code_chunk_security(
     is_insecure = bool(insecure)
     is_safeguard = (not is_insecure) and bool(safeguards)
     if is_insecure:
-        mult = 0.25
+        mult = DEFAULT_INSECURE_PENALTY
     elif is_safeguard and award_safeguard_boost:
-        mult = 1.35
+        mult = DEFAULT_SAFEGUARD_BOOST
     else:
         mult = 1.0
 
@@ -794,9 +831,12 @@ def rerank_chunks_for_case_bench(
 __all__ = [
     "AnnotatedCodeChunk",
     "CodeChunkSecurityClassification",
+    "DEFAULT_INSECURE_PENALTY",
+    "DEFAULT_SAFEGUARD_BOOST",
     "INSECURE_CALL_NAMES",
     "SAFEGUARD_NAME_PATTERNS",
     "classify_code_chunk_security",
+    "detect_code_language",
     "dotted_name",
     "rerank_chunks_for_case_bench",
 ]

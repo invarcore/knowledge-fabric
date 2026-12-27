@@ -17,22 +17,20 @@ class RetrievalStore(Protocol):
     def lexical_search(
         self,
         query_text: str,
-        *,
         top_k: int = 10,
-        filters: dict[str, object] | None = None,
-        tenant_id: str = "default",
+        source_type: str | None = None,
+        tenant_id: str | None = None,
     ) -> list[RetrievalHit]:
-        """Execute full-text keyword search filtered by tenant."""
+        """Execute full-text keyword search filtered by tenant and optional source_type."""
 
     def vector_search(
         self,
         query_vector: list[float],
-        *,
         top_k: int = 10,
-        filters: dict[str, object] | None = None,
-        tenant_id: str = "default",
+        source_type: str | None = None,
+        tenant_id: str | None = None,
     ) -> list[RetrievalHit]:
-        """Execute dense vector similarity search filtered by tenant."""
+        """Execute dense vector similarity search filtered by tenant and optional source_type."""
 
     def get_document(
         self,

@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="https://github.com/invarcore/knowledge-fabric/actions"><img src="https://github.com/invarcore/knowledge-fabric/actions/workflows/ci.yml/badge.svg" alt="CI Status"></a>
-  <a href="https://invarcore.com"><img src="https://img.shields.io/badge/Website-invarcore.com-0284C7?logo=googlechrome&logoColor=white" alt="Invarcore Website"></a>
+  <a href="https://invarcore.com"><img src="https://img.shields.io/badge/Invarcore-Be%20worthy%20of%20trust.-0D9488?style=flat-square" alt="Invarcore — Be worthy of trust."></a>
   <a href="https://github.com/invarcore/knowledge-fabric/actions"><img src="https://img.shields.io/badge/Coverage-94%25-brightgreen.svg" alt="Coverage: 94%"></a>
   <a href="https://github.com/invarcore/knowledge-fabric/releases"><img src="https://img.shields.io/badge/Release-v0.1.4-blue.svg" alt="Release"></a>
   <a href="https://codespaces.new/invarcore/knowledge-fabric"><img src="https://github.com/codespaces/badge.svg" alt="Open in GitHub Codespaces"></a>
